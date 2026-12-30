@@ -14,6 +14,7 @@ public struct Preferences: Codable, Equatable, Sendable {
     public var showDock = false
     public var showDockTime = true
     public var notify = false
+    public var menuReminder: Bool?
     public var presets = [15, 30, 60, 120]
 
     public init() {}

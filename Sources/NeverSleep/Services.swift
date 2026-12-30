@@ -64,21 +64,47 @@ final class Notices: NSObject, UNUserNotificationCenterDelegate {
         completionHandler([.banner, .sound])
     }
 
-    @MainActor func request() async throws -> Bool {
-        let center = UNUserNotificationCenter.current()
-        center.delegate = self
-        return try await center.requestAuthorization(options: [.alert, .sound])
+    @MainActor static func permission() async -> NoticePermission {
+        let state = await UNUserNotificationCenter.current().notificationSettings().authorizationStatus
+        switch state {
+        case .authorized, .provisional: return .allowed
+        case .denied: return .blocked
+        case .notDetermined: return .unknown
+        @unknown default: return .unavailable
+        }
     }
 
-    @MainActor func post(_ title: String) {
+    // Called from the foreground settings window following a user action.
+    @MainActor static func request() async -> NoticePermission {
+        let prior = await permission()
+        guard prior == .unknown else { return prior }
+        guard NSApp.isActive else { return .unavailable }
+        do {
+            _ = try await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound])
+        } catch {
+            let error = error as NSError
+            NSLog("通知授权未完成，域 %@，代码 %ld", error.domain, error.code)
+        }
+        let actual = await permission()
+        return actual == .unknown ? .unavailable : actual
+    }
+
+    @MainActor func post(_ title: String) async -> NoticePermission {
+        let state = await Self.permission()
+        guard state == .allowed else { return state }
         let center = UNUserNotificationCenter.current()
         center.delegate = self
         let content = UNMutableNotificationContent()
         content.title = "NeverSleep"
         content.body = title
         content.sound = .default
-        center.add(UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)) { error in
-            if let error { NSLog("Notification: %@", error.localizedDescription) }
+        do {
+            try await center.add(UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil))
+            return .allowed
+        } catch {
+            let error = error as NSError
+            NSLog("通知投递未完成，域 %@，代码 %ld", error.domain, error.code)
+            return .unavailable
         }
     }
 }

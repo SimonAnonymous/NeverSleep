@@ -375,3 +375,40 @@ private func temporaryFile() -> URL {
     #expect(gate.due(at: 200.935, idle: 500) == true)
     #expect(gate.due(at: 400, idle: 700) == false)
 }
+
+@Test func notificationPermissionDoesNotImplyConsent() throws {
+    var prefs = Preferences()
+    for state: NoticePermission in [.unknown, .blocked, .unavailable] {
+        prefs.selectReminder(.system, permission: state)
+        #expect(prefs.notify == false)
+        #expect(prefs.reminderRoute == .off)
+    }
+    prefs.selectReminder(.system, permission: .allowed)
+    #expect(prefs.notify)
+    #expect(prefs.reminderRoute == .system)
+    prefs.selectReminder(.off, permission: .allowed)
+    #expect(prefs.reminderRoute == .off)
+}
+
+@Test func menuFallbackIsExplicitAndSurvivesFailedRetry() {
+    var prefs = Preferences()
+    prefs.selectReminder(.menu, permission: .unavailable)
+    #expect(!prefs.notify)
+    #expect(prefs.reminderRoute == .menu)
+    prefs.selectReminder(.system, permission: .blocked)
+    #expect(prefs.reminderRoute == .menu)
+    prefs.selectReminder(.system, permission: .allowed)
+    #expect(prefs.reminderRoute == .system)
+    #expect(prefs.menuReminder == nil)
+}
+
+@Test func settingsFrom110RemainReadable() throws {
+    var prefs = Preferences()
+    prefs.showDock = true
+    prefs.threshold = 35
+    prefs.presets = [35, 70]
+    let data = try JSONEncoder().encode(prefs)
+    #expect(!String(decoding: data, as: UTF8.self).contains("menuReminder"))
+    let saved = try JSONDecoder().decode(Preferences.self, from: data)
+    #expect(saved == prefs)
+}

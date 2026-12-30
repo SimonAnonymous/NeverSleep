@@ -14,7 +14,8 @@ ioclasscount RootDomainUserClient
 "$bundle/Contents/MacOS/NeverSleep" --check-ui "$@" >.build/ui.log 2>&1 &
 pid=$!
 trap 'kill "$pid" 2>/dev/null || true' EXIT
-for attempt in {1..24}; do
+for attempt in {1..60}; do
+    if ! kill -0 "$pid" 2>/dev/null; then break; fi
     pmset -g assertions | grep "pid $pid(" >.build/active.txt || true
     if grep -q 'PreventDiskIdle' .build/active.txt; then break; fi
     sleep 0.25
@@ -32,6 +33,12 @@ grep -q 'expired: true totals: (3, 3, 0)' .build/ui.log
 grep -q 'settings: true' .build/ui.log
 grep -q 'clock hidden: true' .build/ui.log
 grep -q 'hidden expired: true' .build/ui.log
+grep -q 'notification isolated: true' .build/ui.log
+grep -q 'lid choice: true' .build/ui.log
+grep -q 'panel bounds: choose-lid .*fits: true' .build/ui.log
+if grep -q 'fits: false' .build/ui.log; then exit 1; fi
+grep -q 'menu start: true' .build/ui.log
+grep -q 'menu end: true' .build/ui.log
 grep -q 'follow: true' .build/ui.log
 grep -q 'takeover: true' .build/ui.log
 grep -q 'renewed: true' .build/ui.log

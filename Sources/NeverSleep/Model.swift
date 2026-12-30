@@ -46,7 +46,12 @@ final class Model: NSObject, ObservableObject {
     var countdownRunning: Bool { uiTimer?.isValid == true }
     #endif
     private var healthTimer: Timer?
-    private var settingsTask: Task<Void, Never>?
+    @Published private(set) var notificationAccess: NoticePermission = .unknown
+    @Published private(set) var requestingNotifications = false
+    @Published private(set) var settingsError: String?
+    private(set) var menuReminderText: String?
+    private var clearReminder: Task<Void, Never>?
+    private var reminderGeneration = 0
     private var recovering = false
     var totals: (Int, Int, Int) { (assertions.created, assertions.released, assertions.held.count) }
     var crowded: Bool { (count ?? 0) >= Health.caution }
@@ -206,7 +211,7 @@ final class Model: NSObject, ObservableObject {
         }
         healthTimer = timer(300, #selector(refreshHealth), tolerance: 15)
         tick()
-        if prefs.notify { notices.post("已开始保持唤醒") }
+        remind("已开始保持唤醒")
     }
 
     private var batteryStop: String {
@@ -301,7 +306,7 @@ final class Model: NSObject, ObservableObject {
         message = reason
         do { try assertions.apply([]) }
         catch { message = "操作未完成，" + error.localizedDescription + "，请退出应用" }
-        if wasRunning && prefs.notify && !quitting { notices.post(reason ?? "已结束保持唤醒") }
+        if wasRunning && !quitting { remind(reason ?? "已结束保持唤醒") }
         if quitting { lid.finish() }
         render?()
     }
@@ -311,23 +316,56 @@ final class Model: NSObject, ObservableObject {
         if status != login { login = status }
     }
     func setLogin(_ enabled: Bool) {
+        settingsError = nil
         do {
             if enabled { try SMAppService.mainApp.register() }
             else { try SMAppService.mainApp.unregister() }
-        } catch { message = "操作未完成，" + error.localizedDescription }
+        } catch { settingsError = "登录项更新失败，请在系统设置的登录项中检查 NeverSleep。" }
         refreshLogin()
     }
 
-    func notifications(_ enabled: Bool) {
-        settingsTask?.cancel()
-        if !enabled { prefs.notify = false; return }
-        settingsTask = Task {
-            do {
-                let allowed = try await notices.request()
-                guard !Task.isCancelled else { return }
-                prefs.notify = allowed
-                if !allowed { message = "请在系统设置中允许通知。" }
-            } catch { message = "操作未完成，" + error.localizedDescription }
+    func beginAuthorization() {
+        requestingNotifications = true
+    }
+
+    func authorizationResult(_ permission: NoticePermission, requested: Bool) {
+        requestingNotifications = false
+        if notificationAccess != permission { notificationAccess = permission }
+        if requested && permission == .allowed {
+            chooseReminder(.system)
+        } else if permission != .allowed && prefs.notify {
+            chooseReminder(.off)
+        }
+    }
+
+    func chooseReminder(_ route: ReminderRoute) {
+        reminderGeneration += 1
+        clearReminder?.cancel()
+        menuReminderText = nil
+        requestingNotifications = false
+        prefs.selectReminder(route, permission: notificationAccess)
+        render?()
+    }
+
+    func remind(_ text: String) {
+        switch prefs.reminderRoute {
+        case .off: return
+        case .system:
+            let generation = reminderGeneration
+            Task {
+                let result = await notices.post(text)
+                guard generation == reminderGeneration else { return }
+                if result != .allowed { authorizationResult(result, requested: false) }
+            }
+        case .menu:
+            clearReminder?.cancel()
+            menuReminderText = text
+            render?()
+            clearReminder = Task { [weak self] in
+                do { try await Task.sleep(for: .seconds(5)) } catch { return }
+                self?.menuReminderText = nil
+                self?.render?()
+            }
         }
     }
 }

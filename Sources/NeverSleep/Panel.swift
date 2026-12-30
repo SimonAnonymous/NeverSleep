@@ -240,6 +240,19 @@ final class Panel: SessionView {
     }
 
     private func addLid(_ y: inout CGFloat) {
+        if confirming != nil && model.lidAllowed {
+            label("请选择本次合盖模式", x: 16, y: y+3, width: 300, weight: .semibold, color: Palette.selectedText)
+            y += 29
+            put(CommandButton("主动接管", style: .primary) { [weak self] in self?.choose(.takeOver) }, 18, y, 105, 30)
+            if model.lidStatus != .following {
+                put(CommandButton("自动跟随", style: .tile) { [weak self] in self?.choose(.automatic) }, 131, y, 105, 30)
+            }
+            put(CommandButton("取消", style: .tile) { [weak self] in self?.confirm() }, 244, y, 90, 30)
+            y += 39
+            let warning = "主动接管会补发合盖请求，结束时清除共享设置。请先退出同类工具。自动跟随只在系统报告会睡眠时接管。合盖前请锁屏、保持通风，切勿装包。"
+            y += notice(warning, x: 16, y: y, width: 318, color: Palette.muted) + 12
+            return
+        }
         label("合盖保持唤醒", x: 16, y: y+3, width: 175, weight: .medium)
         if model.lidStatus == .restoreFailed {
             put(CommandButton("重试撤销", style: .tile) { [model] in model.setLid(.stop) }, 244, y, 90, 24)
@@ -247,7 +260,7 @@ final class Panel: SessionView {
             if model.lidStatus == .following && confirming == nil {
                 put(CommandButton("主动接管", style: .tile) { [weak self] in self?.confirm() }, 212, y, 76, 23)
             } else if model.lidBusy || !model.lidOn {
-                label(model.lidBusy ? "处理中" : "实验性", x: 210, y: y+4, width: 78, size: 12, color: Palette.muted).alignment = .right
+                label(model.lidBusy ? "处理中" : model.checking ? "检测中" : "选择模式", x: 210, y: y+4, width: 78, size: 12, color: Palette.muted).alignment = .right
             }
             let toggle = ActionSwitch("合盖保持唤醒", model.lidOn) { [weak self] enabled in
                 if enabled { self?.confirm() } else { self?.model.setLid(.stop) }
@@ -256,18 +269,12 @@ final class Panel: SessionView {
             put(toggle, 297, y+1, 37, 22)
         }
         y += 34
-        if confirming != nil && model.lidAllowed {
-            let warning = "主动接管会在操作暂停或屏幕变化后补发合盖请求，结束时清除共享设置。请先退出同类工具。自动跟随只在系统报告合盖会睡眠时接管。合盖前请锁屏、保持通风，切勿装包。"
-            y += notice(warning, x: 16, y: y, width: 318, color: Palette.muted) + 8
-            put(CommandButton("主动接管", style: .primary) { [weak self] in self?.choose(.takeOver) }, 18, y, 105, 30)
-            if model.lidStatus != .following {
-                put(CommandButton("自动跟随", style: .tile) { [weak self] in self?.choose(.automatic) }, 131, y, 105, 30)
-            }
-            put(CommandButton("取消", style: .tile) { [weak self] in self?.confirm() }, 244, y, 90, 30)
-            y += 44
-        } else if model.lidOn && !model.lidBusy {
+        if !model.lidOn && !model.lidBusy && !model.checking && model.count == nil {
+            addNote("电源连接数暂不可用，请在设置的诊断区刷新后重试。", &y)
+        }
+        if model.lidOn && !model.lidBusy {
             let following = model.lidStatus == .following
-            label(following ? "跟随系统 · 尚未接管" : "已提交合盖防休眠请求", x: 16, y: y, width: 316, size: 12,
+            label(following ? "自动跟随中 · 尚未接管" : "已提交合盖防休眠请求", x: 16, y: y, width: 316, size: 12,
                   weight: .medium, color: Palette.selectedText)
             y += 23
             switch model.lidTrial {

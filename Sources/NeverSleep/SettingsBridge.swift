@@ -4,7 +4,7 @@ import ServiceManagement
 import WakeCore
 
 /// The settings process is a view only. It cannot issue power or lid commands.
-/// The resident process owns preferences, permissions and all session state.
+/// The foreground window asks macOS for permission. The resident process owns all session state.
 struct SettingsSnapshot: Equatable, Codable {
     let prefs: Preferences
     let launchAtLogin, approval, checking: Bool
@@ -12,6 +12,8 @@ struct SettingsSnapshot: Equatable, Codable {
     let renewals: Int
     let totals: String
     let message: String?
+    let access: NoticePermission
+    let requesting: Bool
 
     @MainActor init(_ m: Model) {
         prefs = m.prefs
@@ -21,18 +23,25 @@ struct SettingsSnapshot: Equatable, Codable {
         count = m.count
         renewals = m.renewalCount
         totals = "\(m.totals.2) / \(m.totals.0) / \(m.totals.1)"
-        message = m.message
+        message = m.settingsError
+        access = m.notificationAccess
+        requesting = m.requestingNotifications
     }
 }
 
 enum SettingsEdit: Codable {
     case login(Bool), notify(Bool), menuTime(Bool), dock(Bool), dockTime(Bool)
+    case requesting, permission(NoticePermission, Bool), menuReminder(Bool), previewReminder
     case lowBattery(Bool), threshold(Int), add(Int), remove(Int), refresh, activated, ready
 
     @MainActor func apply(to model: Model) {
         switch self {
         case .login(let v): model.setLogin(v)
-        case .notify(let v): model.notifications(v)
+        case .notify(let v): if !v { model.chooseReminder(.off) }
+        case .requesting: model.beginAuthorization()
+        case .permission(let grant, let requested): model.authorizationResult(grant, requested: requested)
+        case .menuReminder(let enabled): model.chooseReminder(enabled ? .menu : .off)
+        case .previewReminder: model.remind("提醒测试成功")
         case .menuTime(let v): model.prefs.showMenuTime = v
         case .dock(let v): model.prefs.showDock = v
         case .dockTime(let v): model.prefs.showDockTime = v
@@ -99,7 +108,12 @@ final class SettingsBridge {
                     edit.apply(to: model)
                 }
             } catch { NSLog("读取设置操作失败：%@", error.localizedDescription) }
-            if let self, self.task === child { self.detach() }
+            if let self, self.task === child {
+                self.detach()
+                if let model, model.requestingNotifications {
+                    model.authorizationResult(.unavailable, requested: false)
+                }
+            }
         }
         observer = model.objectWillChange.sink { [weak self, weak model] in
             DispatchQueue.main.async {
@@ -139,6 +153,15 @@ final class SettingsBridge {
 final class SettingsDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var window: NSWindow?
     private var form: SettingsView?
+    private var authorization: Task<Void, Never>?
+    private var wanted = false
+    private var preview: Bool {
+        #if DEBUG
+        return CommandLine.arguments.contains("--preview")
+        #else
+        return false
+        #endif
+    }
 
     func applicationDidFinishLaunching(_ note: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -165,7 +188,7 @@ final class SettingsDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
 
     private func update(_ snapshot: SettingsSnapshot) {
         if let form { form.update(snapshot); return }
-        let form = SettingsView(snapshot: snapshot) { [weak self] in self?.send($0) }
+        let form = SettingsView(snapshot: snapshot) { [weak self] in self?.edit($0) }
         self.form = form
         let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 465, height: 620))
         scroll.hasVerticalScroller = true
@@ -182,6 +205,7 @@ final class SettingsDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         window.center()
         self.window = window
         show()
+        checkPermission(request: false)
         #if DEBUG
         if CommandLine.arguments.contains("--preview") {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { [weak self] in
@@ -203,6 +227,41 @@ final class SettingsDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         catch { NSApp.terminate(nil) }
     }
 
-    func applicationDidBecomeActive(_ note: Notification) { send(.activated) }
+    private func edit(_ edit: SettingsEdit) {
+        switch edit {
+        case .notify(true):
+            guard authorization == nil else { return }
+            wanted = true
+            send(.requesting)
+            checkPermission(request: true)
+        case .notify(false), .menuReminder:
+            wanted = false
+            authorization?.cancel()
+            authorization = nil
+            send(edit)
+        default: send(edit)
+        }
+    }
+
+    private func checkPermission(request: Bool) {
+        guard authorization == nil else { return }
+        authorization = Task { [weak self] in
+            guard let self else { return }
+            let permission: NoticePermission
+            if preview { permission = request ? .unavailable : .unknown }
+            else if request { permission = await Notices.request() }
+            else { permission = await Notices.permission() }
+            guard !Task.isCancelled else { return }
+            authorization = nil
+            if !request && permission == .unknown && wanted { return }
+            send(.permission(permission, wanted))
+            if permission == .allowed { wanted = false }
+        }
+    }
+
+    func applicationDidBecomeActive(_ note: Notification) {
+        send(.activated)
+        if form != nil { checkPermission(request: false) }
+    }
     func windowWillClose(_ note: Notification) { NSApp.terminate(nil) }
 }

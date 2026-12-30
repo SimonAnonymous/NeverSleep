@@ -38,6 +38,7 @@ final class SettingsView: Surface {
         model = snapshot
         renewals.stringValue = String(snapshot.renewals)
         if prior.prefs != snapshot.prefs || prior.launchAtLogin != snapshot.launchAtLogin ||
+            prior.access != snapshot.access || prior.requesting != snapshot.requesting ||
             prior.approval != snapshot.approval || prior.message != snapshot.message ||
             prior.checking != snapshot.checking || prior.count != snapshot.count || prior.totals != snapshot.totals {
             refresh()
@@ -51,7 +52,9 @@ final class SettingsView: Surface {
         subviews.forEach { $0.removeFromSuperview() }
         let extra: CGFloat = model.prefs.showDock ? 1 : 0
         let approval: CGFloat = model.approval ? 1 : 0
-        var y = group("通用", 18, (4 + extra + approval)*34)
+        let fallback = model.access == .blocked || model.access == .unavailable || model.prefs.menuReminder == true
+        let more: CGFloat = fallback && !model.requesting ? 65 : 0
+        var y = group("通用", 18, (4 + extra + approval)*34 + more)
         func option(_ text: String, value: Bool, action: @escaping (Bool) -> Void) {
             label(text, x: 30, y: y+8, width: 340)
             put(ActionSwitch(text, value, action), 395, y+6, 39, 22)
@@ -62,7 +65,36 @@ final class SettingsView: Surface {
             put(CommandButton("在系统设置中允许登录项", style: .tile) { SMAppService.openSystemSettingsLoginItems() }, 31, y+2, 230, 28)
             y += 34
         }
-        option("开始和结束时通知", value: model.prefs.notify) { [send] in send(.notify($0)) }
+        label("开始和结束时通知", x: 30, y: y+8, width: 190)
+        if model.requesting {
+            label("等待系统授权…", x: 242, y: y+9, width: 191, size: 12, color: Palette.muted).alignment = .right
+        } else {
+            if model.prefs.notify {
+                put(CommandButton("测试通知", style: .tile) { [send] in send(.previewReminder) }, 300, y+4, 83, 26)
+            }
+            put(ActionSwitch("开始和结束时通知", model.prefs.notify) { [send] value in send(.notify(value)) },
+                395, y+6, 39, 22)
+        }
+        y += 34
+        if more > 0 {
+            let menu = model.prefs.menuReminder == true
+            let text = menu ? "已改用菜单栏文字提醒。可用上方开关重新申请系统通知。" :
+                model.access == .blocked ? "系统未允许通知。请在系统设置中允许 NeverSleep 通知。" :
+                "系统未能完成授权。可重新开启，或改用菜单栏文字提醒。"
+            _ = notice(text, x: 30, y: y, width: 405, color: Palette.muted)
+            put(CommandButton("打开通知设置", style: .tile) {
+                if let url = URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension") {
+                    NSWorkspace.shared.open(url)
+                }
+            }, 30, y+29, 114, 26)
+            put(CommandButton(menu ? "关闭菜单栏提醒" : "改用菜单栏提醒", style: .tile) { [send] in
+                send(.menuReminder(!menu))
+            }, 155, y+29, 130, 26)
+            if menu {
+                put(CommandButton("测试提醒", style: .tile) { [send] in send(.previewReminder) }, 296, y+29, 91, 26)
+            }
+            y += more
+        }
         option("菜单栏显示倒计时", value: model.prefs.showMenuTime) { [send] in send(.menuTime($0)) }
         option("在程序坞中显示", value: model.prefs.showDock) { [send] in send(.dock($0)) }
         if model.prefs.showDock {
@@ -115,7 +147,7 @@ final class SettingsView: Surface {
         _ = notice("合盖模式仅在当前会话中手动开启。整机连接数达到 900 或无法读取计数时不允许开启。",
                    x: 30, y: y+94, width: 404, color: Palette.muted)
         y += 144
-        if let message = model.message, message.hasPrefix("操作未完成") || message.hasPrefix("请在系统设置") {
+        if let message = model.message {
             y += notice(message, x: 22, y: y, width: 420, color: .systemOrange)
         }
         setFrameSize(NSSize(width: 465, height: y+14))

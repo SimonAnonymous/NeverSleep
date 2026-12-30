@@ -58,7 +58,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             item.button?.toolTip = active ? "正在保持唤醒" : "NeverSleep"
         }
         let countdown = model.session?.deadline != nil
-        let title = countdown && model.prefs.showMenuTime ? " " + model.time : ""
+        let counter = countdown && model.prefs.showMenuTime ? " " + model.time : ""
+        let title = model.menuReminderText.map { " " + $0 } ?? counter
         if item.button?.title != title { item.button?.title = title }
         let badge = model.prefs.showDock && model.prefs.showDockTime && active ? model.time : nil
         if NSApp.dockTile.badgeLabel != badge { NSApp.dockTile.badgeLabel = badge }
@@ -77,7 +78,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         let host = NSViewController()
         host.view = panel
         host.preferredContentSize = panel.frame.size
-        panel.resized = { [weak popover] size in popover?.contentSize = size }
+        panel.resized = { [weak popover, weak host] size in
+            // AppKit uses the controller's preferred size on later layout passes.
+            // Updating only the popover can clip the mode chooser or the end button.
+            if host?.preferredContentSize != size { host?.preferredContentSize = size }
+            if popover?.contentSize != size { popover?.contentSize = size }
+        }
         popover.contentViewController = host
         popover.behavior = .transient
         NSApp.activate(ignoringOtherApps: true)
@@ -148,11 +154,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             try? await Task.sleep(for: .seconds(1))
             print("running:", model.totals, "battery:", model.battery != nil, "health:", model.count ?? -1)
             snapshotView(host.view, "active")
-            model.setLid(.automatic)
+            model.authorizationResult(.unavailable, requested: true)
+            print("notification isolated:", !model.prefs.notify && model.message == nil && model.lidWarning == nil)
+            let toggle = host.view.subviews.compactMap { $0 as? ActionSwitch }.first
+            toggle?.performClick(nil)
+            try? await Task.sleep(for: .milliseconds(120))
+            snapshotView(host.view, "choose-lid")
+            print("lid choice:", host.view.subviews.contains { ($0 as? CommandButton)?.title == "主动接管" })
+            host.view.subviews.compactMap { $0 as? CommandButton }.first { $0.title == "自动跟随" }?.performClick(nil)
             try? await Task.sleep(for: .milliseconds(500))
             print("follow:", model.lidStatus == .following, "monitor:", model.trackingAvailable)
             snapshotView(host.view, "following")
-            model.setLid(.takeOver)
+            host.view.subviews.compactMap { $0 as? CommandButton }.first { $0.title == "主动接管" }?.performClick(nil)
+            host.view.subviews.compactMap { $0 as? CommandButton }.first { $0.title == "主动接管" }?.performClick(nil)
             try? await Task.sleep(for: .milliseconds(500))
             print("takeover:", model.lidStatus == .requested)
             snapshotView(host.view, "requested")
@@ -167,11 +181,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             }
             print("settings:", settings.visible)
             settings.close()
+            model.chooseReminder(.menu)
             model.prefs.showMenuTime = false
             model.prefs.showDock = false
             model.start(until: Date().addingTimeInterval(1.5))
+            print("menu start:", item.button?.title.contains("已开始") == true)
             print("clock hidden:", !model.countdownRunning && model.session != nil)
             try? await Task.sleep(for: .seconds(2))
+            print("menu end:", item.button?.title.contains("已到结束时间") == true)
             print("hidden expired:", model.session == nil && model.totals.2 == 0)
             NSApp.terminate(nil)
         }
@@ -183,6 +200,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 @MainActor
 func snapshotView(_ view: NSView, _ name: String) {
     let size = view.bounds
+    if view is Panel {
+        let bottom = view.subviews.map { $0.frame.maxY }.max() ?? 0
+        print("panel bounds:", name, size.height, bottom, "fits:", bottom <= size.height)
+    }
     guard let bitmap = view.bitmapImageRepForCachingDisplay(in: size) else { return }
     view.cacheDisplay(in: size, to: bitmap)
     guard let context = NSGraphicsContext(bitmapImageRep: bitmap) else { return }
