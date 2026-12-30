@@ -45,6 +45,18 @@ private final class LidDeviceIO: LidDevice {
             var pfd = pollfd(fd: STDIN_FILENO, events: Int16(POLLIN), revents: 0)
             guard poll(&pfd, 1, 0) == 0, causesSleep() == baseline else { throw Failure.unavailable }
         }
+        try writeSetting(disabled)
+    }
+
+    // This path cannot open a connection, write a journal, or query the registry.
+    func renew() throws {
+        guard port != 0 else { throw Failure.unavailable }
+        var pfd = pollfd(fd: STDIN_FILENO, events: Int16(POLLIN), revents: 0)
+        if poll(&pfd, 1, 0) != 0 { return }  // stop or EOF takes priority
+        try writeSetting(true)
+    }
+
+    private func writeSetting(_ disabled: Bool) throws {
         var value: UInt64 = disabled ? 1 : 0
         let status = IOConnectCallScalarMethod(port, UInt32(kPMSetClamshellSleepState),
                                                 &value, 1, nil, nil)
@@ -89,6 +101,7 @@ private struct SimulatedLid: LidDevice {
     func causesSleep() -> Bool? { false }
     func prepareToEnable() {}
     func setDisabled(_ disabled: Bool) {}
+    func renew() {}
 }
 
 private func simulate() -> Int32 {

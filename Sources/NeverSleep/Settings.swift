@@ -61,6 +61,7 @@ struct SettingsView: View {
                 }
                 LabeledContent("断言 · 持有 / 创建 / 释放",
                                value: "\(model.totals.2) / \(model.totals.0) / \(model.totals.1)")
+                LabeledContent("本次会话合盖请求补发次数", value: String(model.renewalCount))
                 Text("合盖模式仅在当前会话中手动开启。整机连接数达到 900 或无法读取计数时不允许开启。")
                     .font(.caption).foregroundStyle(.secondary)
             }

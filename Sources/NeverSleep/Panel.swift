@@ -130,7 +130,9 @@ struct Panel: View {
                     .font(.callout.weight(.medium)).foregroundStyle(palette.selectedText)
                 switch model.lidTrial {
                 case .slept:
-                    note("上次合盖期间检测到睡眠。请保持开盖，检查供电和其他防休眠工具。")
+                    if let seconds = model.lidSleepSeconds {
+                        note("上次合盖期间系统睡眠了 \(seconds) 秒。请保持开盖，检查供电和其他防休眠工具。")
+                    } else { note("上次合盖期间检测到系统睡眠。请保持开盖并检查供电。") }
                 case .noSleepObserved(let seconds):
                     Label("上次合盖 \(seconds) 秒，未检测到系统睡眠。", systemImage: "checkmark.circle")
                         .font(.callout).foregroundStyle(palette.selectedSymbol)
@@ -150,7 +152,7 @@ struct Panel: View {
             }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("主动接管会向系统提交合盖防休眠请求，结束时清除这一共享设置，可能影响其他工具。请先退出同类工具。\n\n自动跟随仅在系统报告合盖会睡眠时接管。合盖前请锁屏、保持通风，切勿装包。")
+            Text("主动接管会在操作暂停或屏幕状态变化后补发合盖请求，结束时清除这一共享设置，可能影响其他工具。请先退出同类工具。\n\n自动跟随仅在系统报告合盖会睡眠时接管。合盖前请锁屏、保持通风，切勿装包。")
         }
     }
 

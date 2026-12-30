@@ -21,16 +21,17 @@ public protocol LidDevice {
     func prepareToEnable() throws
     func causesSleep() -> Bool?
     func setDisabled(_ disabled: Bool) throws
+    func renew() throws
 }
 
 /// The helper protocol uses one byte per command and acknowledgement.
 public enum LidCommand: UInt8, Sendable {
-    case stop = 0, automatic = 1, takeOver = 2
+    case stop = 0, automatic = 1, takeOver = 2, renew = 3
 }
 
 public enum LidStatus: UInt8, Sendable {
     case off = 0, requested = 1, rejected = 2, restoreFailed = 3, disconnected = 4
-    case following = 5, unavailable = 6, changed = 7, snapshotPending = 8
+    case following = 5, unavailable = 6, changed = 7, snapshotPending = 8, renewalFailed = 9
 
     public var enabled: Bool {
         self == .following || self == .requested || self == .snapshotPending
@@ -47,6 +48,7 @@ public struct LidLease<Device: LidDevice> {
     private let journal: URL
     private let boot: String
     public private(set) var status: LidStatus = .off
+    private var explicitTakeover = false
     public private(set) var active = false  // Owns a write that must be balanced.
 
     public init(device: Device, journal: URL, boot: String) {
@@ -72,6 +74,7 @@ public struct LidLease<Device: LidDevice> {
             throw error
         }
         active = true
+        explicitTakeover = takeOver
         // A stale property must not make us immediately undo an accepted request.
         status = device.causesSleep() == false ? .requested : .snapshotPending
     }
@@ -90,6 +93,7 @@ public struct LidLease<Device: LidDevice> {
         // An independent display, power or system rule may still inhibit sleep.
         try device.setDisabled(false)
         active = false
+        explicitTakeover = false
         status = .off
         try FileManager.default.removeItem(at: journal)
     }
@@ -98,6 +102,13 @@ public struct LidLease<Device: LidDevice> {
         do {
             switch command {
             case .stop: try restore()
+            case .renew:
+                guard active, explicitTakeover else { return status }
+                do { try device.renew() }
+                catch {
+                    try restore()
+                    return .renewalFailed
+                }
             case .automatic, .takeOver: try enable(takeOver: command == .takeOver)
             }
             return status

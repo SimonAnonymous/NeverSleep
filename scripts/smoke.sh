@@ -32,6 +32,7 @@ grep -q 'expired: true totals: (3, 3, 0)' .build/ui.log
 grep -q 'settings: true' .build/ui.log
 grep -q 'follow: true' .build/ui.log
 grep -q 'takeover: true' .build/ui.log
+grep -q 'renewed: true' .build/ui.log
 grep -q 'lid stopped: true' .build/ui.log
 if pmset -g assertions | grep -F "pid $pid("; then exit 1; fi
 ioclasscount RootDomainUserClient

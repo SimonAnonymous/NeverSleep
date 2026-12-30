@@ -28,6 +28,11 @@ private final class Fake: AssertionDriver, LidDevice {
         releases.append(id)
     }
     func causesSleep() -> Bool? { sleeps }
+    var renewFails = false
+    func renew() throws {
+        if renewFails { throw Fault.refused }
+        try setDisabled(true)
+    }
     func setDisabled(_ disabled: Bool) throws {
         if refused || (!disabled && restoreFails) { throw Fault.refused }
         changes.append(disabled)
@@ -278,4 +283,54 @@ private func temporaryFile() -> URL {
     #expect(trial.update(closed: false, at: sample(45)) == .slept)
     #expect(trial.update(closed: true, at: sample(50)) == nil)
     #expect(trial.update(closed: false, at: sample(80, awake: 60)) == .slept)
+}
+
+@Test func lastInputAfterPowerdResetRenewsBeforeClose() {
+    // Relative times of the last input burst, powerd clearing the bit, and lid close.
+    var gate = LidRefresh()
+    #expect(gate.due(at: 0, idle: 0) == false)
+    #expect(gate.due(at: 0.2, idle: 0.2) == false)
+    #expect(gate.due(at: 0.5, idle: 0.5) == true)
+    #expect(gate.due(at: 1.15, idle: 1.15) == false)
+    for n in 2...7200 { #expect(gate.due(at: Double(n), idle: Double(n)) == false) }
+}
+
+@Test func inputBurstsAndSystemEventsAreCoalesced() {
+    var ramp = LidRefresh()
+    for n in 0...20 { #expect(ramp.due(at: Double(n) / 10, idle: 0) == false) }
+    ramp.changed(at: 2.05)
+    ramp.changed(at: 2.1)
+    #expect(ramp.due(at: 2.3, idle: 0.3) == false)
+    #expect(ramp.due(at: 2.6, idle: 0.6) == true)
+    #expect(ramp.due(at: 3.2, idle: 1.2) == false)
+}
+
+@Test func renewIsRestrictedToLiveExplicitTakeover() {
+    let fake = Fake()
+    let file = temporaryFile()
+    defer { try? FileManager.default.removeItem(at: file) }
+    var lease = LidLease(device: fake, journal: file, boot: "test")
+    #expect(lease.perform(.renew) == .off)
+    #expect(lease.perform(.automatic) == .requested)
+    #expect(lease.perform(.renew) == .requested)
+    #expect(fake.changes == [true])
+    #expect(lease.perform(.stop) == .off)
+    #expect(lease.perform(.takeOver) == .requested)
+    fake.sleeps = true
+    #expect(lease.perform(.renew) == .requested)
+    #expect(fake.sleeps == false)
+    #expect(fake.connects == 2)
+    fake.renewFails = true
+    #expect(lease.perform(.renew) == .renewalFailed)
+    #expect(!lease.active)
+    #expect(lease.perform(.renew) == .off)
+    #expect(fake.changes == [true, false, true, true, false])
+}
+
+@Test func kernelEvidenceRecoversMissedNotification() {
+    let sample = SleepEvidence(sleep: 197.510, wake: 211.722, reason: "Clamshell Sleep")
+    #expect(sample.lidSleep(since: 81) == 14)
+    #expect(sample.lidSleep(since: 243) == nil)
+    #expect(SleepEvidence(sleep: 1, wake: 3, reason: "Software Sleep").lidSleep(since: 0) == nil)
+    #expect(SleepEvidence(sleep: 3, wake: 1, reason: "Clamshell Sleep").lidSleep(since: 0) == nil)
 }
