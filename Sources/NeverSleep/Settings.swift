@@ -36,7 +36,7 @@ final class SettingsView: Surface {
     func update(_ snapshot: SettingsSnapshot) {
         let prior = model
         model = snapshot
-        renewals.stringValue = String(snapshot.renewals)
+        renewals.stringValue = "\(snapshot.renewals) / \(snapshot.batteryRenewals)"
         if prior.prefs != snapshot.prefs || prior.launchAtLogin != snapshot.launchAtLogin ||
             prior.access != snapshot.access || prior.requesting != snapshot.requesting ||
             prior.approval != snapshot.approval || prior.message != snapshot.message ||
@@ -46,7 +46,7 @@ final class SettingsView: Surface {
     }
 
     private func refresh() {
-        renewals.stringValue = String(model.renewals)
+        renewals.stringValue = "\(model.renewals) / \(model.batteryRenewals)"
         let editing = newPreset.currentEditor() != nil
         if editing { window?.makeFirstResponder(nil) }
         subviews.forEach { $0.removeFromSuperview() }
@@ -142,8 +142,8 @@ final class SettingsView: Surface {
         label("断言 · 持有 / 创建 / 释放", x: 30, y: y+40, width: 257)
         label(model.totals, x: 290, y: y+40,
               width: 142, color: Palette.muted).alignment = .right
-        label("本次会话合盖请求补发次数", x: 30, y: y+69, width: 308)
-        put(renewals, 345, y+69, 87, 20)
+        label("合盖补发 · 总计 / 电池合盖期间", x: 30, y: y+69, width: 258)
+        put(renewals, 290, y+69, 142, 20)
         _ = notice("合盖模式仅在当前会话中手动开启。整机连接数达到 900 或无法读取计数时不允许开启。",
                    x: 30, y: y+94, width: 404, color: Palette.muted)
         y += 144

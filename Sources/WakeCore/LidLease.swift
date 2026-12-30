@@ -29,6 +29,42 @@ public enum LidCommand: UInt8, Sendable {
     case stop = 0, automatic = 1, takeOver = 2, renew = 3
 }
 
+/// A user choice is distinct from the observed state. Both modes can own a request.
+public enum LidMode: CaseIterable, Sendable {
+    case takeOver, automatic
+
+    public var command: LidCommand { self == .takeOver ? .takeOver : .automatic }
+    public init?(_ command: LidCommand) {
+        switch command {
+        case .takeOver: self = .takeOver
+        case .automatic: self = .automatic
+        case .renew, .stop: return nil
+        }
+    }
+}
+
+/// The single helper responds in FIFO order. Only the newest command can
+/// update the UI, even if a renewal, mode change and stop overlap.
+public struct LidReplies {
+    private var pending = 0
+    private var latest: LidCommand?
+    public init() {}
+    public var waiting: Bool { pending != 0 }
+
+    public mutating func sent(_ command: LidCommand) {
+        latest = command
+        pending += 1
+    }
+
+    public mutating func acknowledged() -> LidCommand? {
+        guard pending > 0 else { return nil }
+        pending -= 1
+        guard pending == 0 else { return nil }
+        defer { latest = nil }
+        return latest
+    }
+}
+
 public enum LidStatus: UInt8, Sendable {
     case off = 0, requested = 1, rejected = 2, restoreFailed = 3, disconnected = 4
     case following = 5, unavailable = 6, changed = 7, snapshotPending = 8, renewalFailed = 9
@@ -58,7 +94,17 @@ public struct LidLease<Device: LidDevice> {
     }
 
     public mutating func enable(takeOver: Bool = false) throws {
-        guard !active else { return }
+        if active {
+            guard explicitTakeover != takeOver else { return }
+            if takeOver {
+                // Automatic already acquired this request. Reuse it and allow renewals.
+                explicitTakeover = true
+                return
+            }
+            // Our own override masks the system's policy. Withdraw it once before
+            // deciding whether automatic mode needs a request of its own.
+            try restore()
+        }
         guard let original = device.causesSleep() else { throw Failure.unavailable }
         if !original && !takeOver {
             status = .following

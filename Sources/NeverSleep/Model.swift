@@ -14,8 +14,9 @@ final class Model: NSObject, ObservableObject {
     @Published private(set) var lidTrial: LidTrial.Result?
     @Published private(set) var lidSleepSeconds: Int?
     @Published private(set) var renewalCount = 0
-    private var takeover = false
-    private var renewing = false
+    @Published private(set) var batteryRenewalCount = 0
+    private var pendingBatteryRenewal = false
+    @Published private(set) var lidMode: LidMode?
     @Published private(set) var trackingAvailable = true
     var lidOn: Bool { lidStatus.enabled }
     var lidAllowed: Bool { !crowded && count != nil && session != nil && !lidBusy }
@@ -44,6 +45,12 @@ final class Model: NSObject, ObservableObject {
     private var uiTimer: Timer?
     #if DEBUG
     var countdownRunning: Bool { uiTimer?.isValid == true }
+    func simulateLid(closed: Bool, onBattery: Bool) {
+        guard CommandLine.arguments.contains("--check-ui"),
+              let value = Battery(current: 80, maximum: 100, pluggedIn: !onBattery) else { return }
+        lidMonitor.powerChanged(.battery(value))
+        lidMonitor.simulateClosed(closed)
+    }
     #endif
     private var healthTimer: Timer?
     @Published private(set) var notificationAccess: NoticePermission = .unknown
@@ -69,7 +76,7 @@ final class Model: NSObject, ObservableObject {
            let old = try? decoder.decode(Session.self, from: data), !old.expired(at: Date()) {
             suspended = old
         } else { defaults.removeObject(forKey: "session") }
-        lid.onReply = { [weak self] status in self?.lidResponse(status) }
+        lid.onReply = { [weak self] command, status in self?.lidResponse(command, status) }
         lidMonitor.onPolicyChange = { [weak self] sleep in
             guard let self, sleep, self.lidStatus == .following, self.lidAllowed else { return }
             self.setLid(.automatic)
@@ -82,10 +89,10 @@ final class Model: NSObject, ObservableObject {
             self?.lidTrial = .slept
             self?.lidSleepSeconds = seconds
         }
-        lidMonitor.onRenew = { [weak self] in
-            guard let self, self.takeover, self.lidOn, self.lidAllowed, !self.renewing,
+        lidMonitor.onRenew = { [weak self] batteryMaintenance in
+            guard let self, self.lidMode == .takeOver, self.lidOn, self.lidAllowed, !self.lid.waiting,
                   self.session?.expired(at: Date()) == false else { return }
-            self.renewing = true
+            self.pendingBatteryRenewal = batteryMaintenance
             self.lid.send(.renew)
         }
         if recoverLid, FileManager.default.fileExists(atPath: Storage.journal.path) {
@@ -110,8 +117,8 @@ final class Model: NSObject, ObservableObject {
 
     func setLid(_ command: LidCommand) {
         if command != .stop {
-            guard lidAllowed, lidStatus != .restoreFailed else { return }
-            takeover = command == .takeOver
+            guard LidMode(command) != nil, lidAllowed, lidStatus != .restoreFailed,
+                  session?.expired(at: Date()) == false else { return }
             trackingAvailable = lidMonitor.start()
             if !trackingAvailable && command == .automatic {
                 lidWarning = "无法监听合盖状态，请选择主动接管或重新打开应用。"
@@ -119,11 +126,11 @@ final class Model: NSObject, ObservableObject {
             }
         } else {
             guard recovering || lidStatus.needsCleanup || lidBusy else { return }
-            takeover = false
-            renewing = false
             lidMonitor.checkLastSleep()
             lidMonitor.stop()
         }
+        lidMonitor.disableRenewal()
+        pendingBatteryRenewal = false
         lidBusy = true
         lidWarning = nil
         lid.send(command)
@@ -134,19 +141,24 @@ final class Model: NSObject, ObservableObject {
         lidOn ? prefs.protections.union([.system]) : prefs.protections
     }
 
-    private func lidResponse(_ status: LidStatus) {
-        if renewing {
-            renewing = false
-            if status == .requested || status == .snapshotPending {
-                renewalCount += 1
-                return
-            }
+    private func lidResponse(_ command: LidCommand?, _ status: LidStatus) {
+        if command == .renew && (status == .requested || status == .snapshotPending) {
+            renewalCount += 1
+            if pendingBatteryRenewal { batteryRenewalCount += 1 }
+            pendingBatteryRenewal = false
+            return
         }
+        pendingBatteryRenewal = false
         lidBusy = false
         recovering = false
         lidStatus = status
-        if !lidOn { lidMonitor.stop(); takeover = false }
-        else if takeover { lidMonitor.enableRenewal() }
+        lidMode = status.enabled ? command.flatMap(LidMode.init) : nil
+        if !lidOn { lidMonitor.stop() }
+        if session != nil && !prefs.lowBattery { configureBattery() }
+        if lidMode == .takeOver && session != nil && !lidBusy {
+            lidMonitor.powerChanged(battery)
+            lidMonitor.enableRenewal()
+        }
         switch status {
         case .off, .requested, .following, .snapshotPending: lidWarning = nil
         case .unavailable: lidWarning = "未读到合盖状态。请在带内置显示屏的 Mac 上开盖后重试。"
@@ -193,6 +205,16 @@ final class Model: NSObject, ObservableObject {
             message = "结束时间已过，请重新选择。"
             return
         }
+        begin(next, resuming: false)
+    }
+
+    func resume(_ previous: Session) {
+        guard session == nil, suspended == previous else { return }
+        guard !previous.expired(at: Date()) else { discard(); return }
+        begin(previous, resuming: true)
+    }
+
+    private func begin(_ next: Session, resuming: Bool) {
         message = nil
         if prefs.lowBattery, case .battery(let reading) = PowerSource.read(), reading.shouldStop(prefs) {
             message = batteryStop
@@ -211,7 +233,7 @@ final class Model: NSObject, ObservableObject {
         }
         healthTimer = timer(300, #selector(refreshHealth), tolerance: 15)
         tick()
-        remind("已开始保持唤醒")
+        if !resuming { remind("已开始保持唤醒") }
     }
 
     private var batteryStop: String {
@@ -221,13 +243,17 @@ final class Model: NSObject, ObservableObject {
     private func configureBattery() {
         monitor.stop()
         battery = nil
-        guard prefs.lowBattery, session != nil else { return }
+        // Disabling the low-battery cutoff must not disable power-source tracking.
+        guard session != nil, prefs.lowBattery || lidMode == .takeOver else { return }
         monitor.start { [weak self] source in
             guard let self else { return }
             self.battery = source
             if case .battery(let value) = source, value.shouldStop(self.prefs) {
                 self.stop(reason: self.batteryStop)
-            } else if source == .unknown { NSLog("Battery data unavailable") }
+            } else {
+                self.lidMonitor.powerChanged(source)
+                if source == .unknown { NSLog("Battery data unavailable") }
+            }
         }
     }
 
@@ -299,6 +325,7 @@ final class Model: NSObject, ObservableObject {
         lidTrial = nil
         lidSleepSeconds = nil
         renewalCount = 0
+        batteryRenewalCount = 0
         if !lidStatus.needsCleanup && !lidBusy && lidStatus != .disconnected { lidWarning = nil }
         session = nil
         time = ""

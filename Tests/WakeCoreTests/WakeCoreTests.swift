@@ -412,3 +412,155 @@ private func temporaryFile() -> URL {
     let saved = try JSONDecoder().decode(Preferences.self, from: data)
     #expect(saved == prefs)
 }
+
+@Test func switchingFromTakeoverReleasesBeforeFollowing() {
+    let fake = Fake()
+    fake.sleeps = false
+    fake.stale = true
+    let file = temporaryFile()
+    defer { try? FileManager.default.removeItem(at: file) }
+    var lease = LidLease(device: fake, journal: file, boot: "test")
+    #expect(lease.perform(.takeOver) == .requested)
+    #expect(lease.perform(.automatic) == .following)
+    #expect(!lease.active)
+    #expect(!FileManager.default.fileExists(atPath: file.path))
+    #expect(lease.perform(.renew) == .following)
+    #expect(fake.changes == [true, false])
+}
+
+@Test func automaticWithOwnedRequestCanBePromoted() {
+    let fake = Fake()
+    let file = temporaryFile()
+    defer { try? FileManager.default.removeItem(at: file) }
+    var lease = LidLease(device: fake, journal: file, boot: "test")
+    #expect(lease.perform(.automatic) == .requested)
+    #expect(lease.perform(.takeOver) == .requested)
+    #expect(lease.perform(.renew) == .requested)
+    #expect(fake.changes == [true, true])
+    #expect(fake.connects == 1)
+    #expect(lease.perform(.stop) == .off)
+}
+
+@Test func oneHundredRoundTripsKeepOnlyTheCurrentMode() {
+    let fake = Fake()
+    fake.sleeps = false
+    fake.stale = true
+    let file = temporaryFile()
+    defer { try? FileManager.default.removeItem(at: file) }
+    var lease = LidLease(device: fake, journal: file, boot: "test")
+    for _ in 0..<100 {
+        for _ in 0..<2 { #expect(lease.perform(.automatic) == .following) }
+        for _ in 0..<2 { #expect(lease.perform(.takeOver) == .requested) }
+        #expect(lease.perform(.automatic) == .following)
+        #expect(lease.perform(.renew) == .following)
+        #expect(!FileManager.default.fileExists(atPath: file.path))
+    }
+    #expect(lease.perform(.stop) == .off)
+    #expect(fake.changes == Array(repeating: [true, false], count: 100).flatMap { $0 })
+}
+
+@Test func switchingModesWhenAutomaticAlsoNeedsAnAssertion() {
+    let fake = Fake()
+    let file = temporaryFile()
+    defer { try? FileManager.default.removeItem(at: file) }
+    var lease = LidLease(device: fake, journal: file, boot: "test")
+    #expect(lease.perform(.takeOver) == .requested)
+    #expect(lease.perform(.automatic) == .requested)
+    #expect(lease.active)
+    let before = fake.changes
+    #expect(lease.perform(.renew) == .requested)
+    #expect(fake.changes == before)
+    #expect(lease.perform(.takeOver) == .requested)
+    #expect(lease.perform(.renew) == .requested)
+    #expect(fake.changes == before + [true])
+    #expect(lease.perform(.stop) == .off)
+}
+
+@Test func failedWithdrawalDoesNotPretendTheNewModeWasApplied() {
+    let fake = Fake()
+    let file = temporaryFile()
+    defer { try? FileManager.default.removeItem(at: file) }
+    var lease = LidLease(device: fake, journal: file, boot: "test")
+    #expect(lease.perform(.takeOver) == .requested)
+    fake.restoreFails = true
+    #expect(lease.perform(.automatic) == .restoreFailed)
+    #expect(lease.active)
+    #expect(FileManager.default.fileExists(atPath: file.path))
+    fake.restoreFails = false
+    #expect(lease.perform(.stop) == .off)
+    #expect(!lease.active)
+}
+
+@Test func latestModeOrStopSupersedesRenewalInFlight() {
+    var replies = LidReplies()
+    for next in [LidCommand.automatic, .stop] {
+        replies.sent(.renew)
+        replies.sent(next)
+        #expect(replies.acknowledged() == nil)
+        #expect(replies.waiting)
+        #expect(replies.acknowledged() == next)
+        #expect(!replies.waiting)
+        #expect(replies.acknowledged() == nil)
+    }
+    replies.sent(.takeOver)
+    replies.sent(.stop)
+    #expect(replies.acknowledged() == nil)
+    #expect(replies.acknowledged() == .stop)
+}
+
+@Test func maintenanceOnlyForExplicitTakeoverOnBatteryWithLidClosed() {
+    for active in [false, true] {
+        for closed in [false, true] {
+            for battery in [false, true] {
+                var policy = BatteryLidPolicy()
+                policy.takeover = active
+                policy.closed = closed
+                policy.onBattery = battery
+                #expect(policy.maintain == (active && closed && battery))
+            }
+        }
+    }
+    #expect(!BatteryLidPolicy.usesBattery(.unknown))
+    #expect(!BatteryLidPolicy.usesBattery(.noBattery))
+    #expect(!BatteryLidPolicy.usesBattery(nil))
+}
+
+@Test func batteryCutoffIsIndependentOfLidPolicy() throws {
+    let low = try #require(Battery(current: 19, maximum: 100, pluggedIn: false))
+    let ac = try #require(Battery(current: 19, maximum: 100, pluggedIn: true))
+    var prefs = Preferences()
+    #expect(BatteryLidPolicy.usesBattery(.battery(low)))
+    #expect(!BatteryLidPolicy.usesBattery(.battery(ac)))
+    #expect(low.shouldStop(prefs))
+    #expect(!ac.shouldStop(prefs))
+    prefs.lowBattery = false
+    #expect(!low.shouldStop(prefs))
+    #expect(BatteryLidPolicy.usesBattery(.battery(low)))
+}
+
+@Test func threeMinutesOnBatteryKeepOneAcquisitionAndStopOnModeChange() {
+    let fake = Fake()
+    fake.sleeps = false
+    fake.stale = true
+    let file = temporaryFile()
+    defer { try? FileManager.default.removeItem(at: file) }
+    var lease = LidLease(device: fake, journal: file, boot: "test")
+    var policy = BatteryLidPolicy()
+    policy.takeover = true
+    policy.closed = true
+    policy.onBattery = true
+    #expect(lease.perform(.takeOver) == .requested)
+    let ticks = Int(180 / BatteryLidPolicy.interval)
+    for _ in 0..<ticks where policy.maintain {
+        #expect(lease.perform(.renew) == .requested)
+    }
+    #expect(fake.connects == 1)
+    #expect(fake.changes.count == ticks + 1)
+    #expect(lease.perform(.automatic) == .following)
+    policy.takeover = false
+    #expect(!policy.maintain)
+    #expect(lease.perform(.renew) == .following)
+    #expect(fake.changes.count == ticks + 2)
+    #expect(fake.changes.last == false)
+    #expect(!FileManager.default.fileExists(atPath: file.path))
+}

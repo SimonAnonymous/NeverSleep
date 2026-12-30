@@ -135,6 +135,101 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
     }
 
+    /// Exercise AppKit controls and the real pipe against the simulated lid device.
+    private func exerciseSwitches(in view: NSView) async -> Bool {
+        func button(_ title: String) -> CommandButton? {
+            view.subviews.compactMap { $0 as? CommandButton }.first { $0.title == title }
+        }
+        func press(_ title: String) -> Bool {
+            guard let item = button(title), item.isEnabled else { return false }
+            item.performClick(nil)
+            return true
+        }
+        func waitFor(_ mode: LidMode?) async -> Bool {
+            for _ in 0..<60 {
+                try? await Task.sleep(for: .milliseconds(20))
+                if !model.lidBusy && model.lidMode == mode && model.lidOn == (mode != nil) {
+                    return mode == nil || button("切换模式") != nil
+                }
+            }
+            return false
+        }
+        func choices(_ current: LidMode?) -> Bool {
+            let controls = ["主动接管", "自动跟随", "取消"].compactMap(button)
+            guard controls.count == 3, controls.allSatisfy({ $0.isEnabled }) else { return false }
+            let values = controls.map { $0.accessibilityValue() as? String }
+            return values[0] == (current == .takeOver ? "当前模式" : "可选择")
+                && values[1] == (current == .automatic ? "当前模式" : "可选择")
+                && controls[0].frame.maxX < controls[1].frame.minX
+                && controls[1].frame.maxX < controls[2].frame.minX
+        }
+        func toggle() -> Bool {
+            guard let item = view.subviews.compactMap({ $0 as? LidSwitch }).first, item.isEnabled else { return false }
+            item.performClick(nil)
+            return true
+        }
+
+        model.start(until: nil)
+        defer { model.stop() }
+        let session = model.session
+        try? await Task.sleep(for: .milliseconds(100))
+        guard toggle(), choices(nil), press("取消"), !model.lidOn, !model.lidBusy,
+              toggle(), press("自动跟随"), await waitFor(.automatic) else { return false }
+        for index in 0..<8 {
+            guard press("切换模式"), choices(.automatic) else { return false }
+            if index == 0 {
+                snapshotView(view, "switch-following")
+                guard press("取消"), model.lidMode == .automatic, !model.lidBusy,
+                      press("切换模式"), press("自动跟随"), !model.lidBusy,
+                      press("切换模式"), choices(.automatic) else { return false }
+            }
+            guard let takeover = button("主动接管") else { return false }
+            takeover.performClick(nil)
+            // Repeat a queued click on the old control before the helper replies.
+            takeover.performClick(nil)
+            guard await waitFor(.takeOver), press("切换模式"), choices(.takeOver) else { return false }
+            if index == 0 {
+                snapshotView(view, "switch-takeover")
+                guard press("取消"), model.lidMode == .takeOver, !model.lidBusy,
+                      press("切换模式"), press("主动接管"), !model.lidBusy,
+                      press("切换模式"), choices(.takeOver) else { return false }
+            }
+            guard press("自动跟随"), await waitFor(.automatic), model.lidStatus == .following,
+                  model.session == session, model.totals.2 == 3 else { return false }
+        }
+        guard toggle(), await waitFor(nil), toggle(), choices(nil), press("主动接管") else { return false }
+        model.stop()
+        return await waitFor(nil) && model.session == nil && model.totals.2 == 0
+    }
+
+    private func exerciseBattery() async -> Bool {
+        let original = model.prefs.lowBattery
+        model.prefs.lowBattery = false
+        defer { model.stop(); model.prefs.lowBattery = original }
+        model.start(until: nil)
+        model.setLid(.takeOver)
+        try? await Task.sleep(for: .milliseconds(350))
+        guard model.lidOn, model.battery != nil else { return false }
+        model.simulateLid(closed: true, onBattery: true)
+        try? await Task.sleep(for: .milliseconds(2400))
+        let count = model.batteryRenewalCount
+        guard count >= 2 else { return false }
+        model.simulateLid(closed: true, onBattery: false)
+        try? await Task.sleep(for: .milliseconds(1300))
+        guard model.batteryRenewalCount == count else { return false }
+        model.simulateLid(closed: true, onBattery: true)
+        try? await Task.sleep(for: .milliseconds(400))
+        let resumed = model.batteryRenewalCount
+        guard resumed > count else { return false }
+        model.simulateLid(closed: false, onBattery: true)
+        try? await Task.sleep(for: .milliseconds(1250))
+        guard model.batteryRenewalCount == resumed else { return false }
+        model.simulateLid(closed: true, onBattery: true)
+        model.setLid(.automatic)
+        try? await Task.sleep(for: .milliseconds(1350))
+        return model.lidMode == .automatic && model.batteryRenewalCount == resumed
+    }
+
     private func checkUI() {
         Task {
             try? await Task.sleep(for: .seconds(1))
@@ -156,7 +251,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             snapshotView(host.view, "active")
             model.authorizationResult(.unavailable, requested: true)
             print("notification isolated:", !model.prefs.notify && model.message == nil && model.lidWarning == nil)
-            let toggle = host.view.subviews.compactMap { $0 as? ActionSwitch }.first
+            let toggle = host.view.subviews.compactMap { $0 as? LidSwitch }.first
             toggle?.performClick(nil)
             try? await Task.sleep(for: .milliseconds(120))
             snapshotView(host.view, "choose-lid")
@@ -165,7 +260,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             try? await Task.sleep(for: .milliseconds(500))
             print("follow:", model.lidStatus == .following, "monitor:", model.trackingAvailable)
             snapshotView(host.view, "following")
-            host.view.subviews.compactMap { $0 as? CommandButton }.first { $0.title == "主动接管" }?.performClick(nil)
+            host.view.subviews.compactMap { $0 as? CommandButton }.first { $0.title == "切换模式" }?.performClick(nil)
             host.view.subviews.compactMap { $0 as? CommandButton }.first { $0.title == "主动接管" }?.performClick(nil)
             try? await Task.sleep(for: .milliseconds(500))
             print("takeover:", model.lidStatus == .requested)
@@ -175,6 +270,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             try? await Task.sleep(for: .seconds(3))
             print("lid stopped:", model.lidStatus == .off && !model.lidBusy)
             print("expired:", model.session == nil, "totals:", model.totals)
+            let switched = await exerciseSwitches(in: host.view)
+            print("switch loop:", switched)
+            let battery = await exerciseBattery()
+            print("battery transitions:", battery)
             openSettings()
             for _ in 0..<50 where !settings.visible {
                 try? await Task.sleep(for: .milliseconds(100))

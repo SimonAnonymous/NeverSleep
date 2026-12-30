@@ -12,17 +12,19 @@ final class LidMonitor: NSObject {
     private var root: io_service_t = 0
     private var trial = LidTrial()
     private var gate = LidRefresh()
-    private var renewalEnabled = false
+    private var policy = BatteryLidPolicy()
+    private var renewalEnabled: Bool { policy.takeover }
+    private var batteryTimer: Timer?
     private var activity: Task<Void, Never>?
     private var pendingEvent: Task<Void, Never>?
     private var sampleTimer: Timer?
-    private var closed = false
+    private var closed: Bool { policy.closed }
     private var since: TimeInterval = 0
     private var checkedSleep: TimeInterval = 0
     var onPolicyChange: ((Bool) -> Void)?
     var onResult: ((LidTrial.Result) -> Void)?
     var onSleepEvidence: ((Int) -> Void)?
-    var onRenew: (() -> Void)?
+    var onRenew: ((_ batteryMaintenance: Bool) -> Void)?
     var observing: Bool { root != 0 }
 
     func start() -> Bool {
@@ -68,10 +70,57 @@ final class LidMonitor: NSObject {
 
     func enableRenewal() {
         guard observing, !renewalEnabled else { return }
-        renewalEnabled = true
+        policy.takeover = true
         gate = LidRefresh()
         resumeActivity()
+        updateMaintenance()
     }
+
+    func disableRenewal() {
+        policy.takeover = false
+        updateMaintenance()
+        pauseActivity()
+        gate = LidRefresh()
+    }
+
+    func powerChanged(_ source: PowerSource?) {
+        let onBattery = BatteryLidPolicy.usesBattery(source)
+        guard onBattery != policy.onBattery else { return }
+        policy.onBattery = onBattery
+        updateMaintenance()
+        scheduleChange()
+    }
+
+    private func updateMaintenance() {
+        guard observing, policy.maintain else {
+            batteryTimer?.invalidate()
+            batteryTimer = nil
+            return
+        }
+        guard batteryTimer == nil else { return }
+        // The first fire is immediate. Only a byte is sent to the helper,
+        // which reuses its open port and yields to stop or EOF.
+        let interval = BatteryLidPolicy.interval
+        let task = Timer(fireAt: Date(), interval: interval, target: self,
+                         selector: #selector(maintainOnBattery), userInfo: nil, repeats: true)
+        task.tolerance = 0.10
+        batteryTimer = task
+        RunLoop.main.add(task, forMode: .common)
+    }
+
+    @objc private func maintainOnBattery() {
+        guard observing, policy.maintain else { return }
+        onRenew?(true)
+    }
+
+    #if DEBUG
+    private var simulatedClosed: Bool?
+    func simulateClosed(_ closed: Bool) {
+        guard CommandLine.arguments.contains("--check-ui") else { return }
+        simulatedClosed = closed
+        observed(closed: closed)
+    }
+    #endif
 
     private func resumeActivity() {
         guard renewalEnabled, !closed, activity == nil else { return }
@@ -93,7 +142,13 @@ final class LidMonitor: NSObject {
     }
 
     private nonisolated static func idleTime() -> TimeInterval? {
-        CGEventType(rawValue: UInt32.max).map {
+        #if DEBUG
+        // UI regression runs must not depend on keyboard activity in other apps.
+        if CommandLine.arguments.contains("--check-ui") && !CommandLine.arguments.contains("--profile-ui") {
+            return ProcessInfo.processInfo.systemUptime
+        }
+        #endif
+        return CGEventType(rawValue: UInt32.max).map {
             CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: $0)
         }
     }
@@ -114,7 +169,7 @@ final class LidMonitor: NSObject {
 
     private func checkActivity(idle: TimeInterval?) {
         guard observing, renewalEnabled, !closed else { return }
-        if gate.due(at: ProcessInfo.processInfo.systemUptime, idle: idle) { onRenew?() }
+        if gate.due(at: ProcessInfo.processInfo.systemUptime, idle: idle) { onRenew?(false) }
     }
 
     private func pauseActivity() {
@@ -133,8 +188,9 @@ final class LidMonitor: NSObject {
 
     private func observed(closed: Bool) {
         guard observing, self.closed != closed else { return }
-        self.closed = closed
+        policy.closed = closed
         if closed { pauseActivity() } else { resumeActivity() }
+        updateMaintenance()
         if let result = trial.update(closed: closed, at: .now()) {
             onResult?(result)
             checkLastSleep()
@@ -147,6 +203,9 @@ final class LidMonitor: NSObject {
     }
 
     @objc private func sample() {
+        #if DEBUG
+        if simulatedClosed != nil { return }
+        #endif
         if let state = value("AppleClamshellState") as? Bool, state != closed { observed(closed: state) }
     }
 
@@ -177,13 +236,15 @@ final class LidMonitor: NSObject {
         NotificationCenter.default.removeObserver(self)
         sampleTimer?.invalidate()
         sampleTimer = nil
-        renewalEnabled = false
-        pauseActivity()
+        disableRenewal()
         if notifier != 0 { IOObjectRelease(notifier); notifier = 0 }
         if let port { IONotificationPortDestroy(port) }
         port = nil
         if root != 0 { IOObjectRelease(root); root = 0 }
         trial = LidTrial()
-        closed = false
+        policy = BatteryLidPolicy()
+        #if DEBUG
+        simulatedClosed = nil
+        #endif
     }
 }

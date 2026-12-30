@@ -54,3 +54,22 @@ public struct SleepEvidence: Equatable, Sendable {
         return max(1, Int((wake - sleep).rounded()))
     }
 }
+
+/// The idle-input sampler is paused when the lid closes. On battery power,
+/// an explicit takeover still needs maintenance through the existing port.
+/// Events never open a client or change a preference on their own.
+public struct BatteryLidPolicy: Equatable, Sendable {
+    public static let interval: TimeInterval = 1
+    public var closed = false
+    public var takeover = false
+    public var onBattery = false
+
+    public init() {}
+
+    public var maintain: Bool { closed && takeover && onBattery }
+
+    public static func usesBattery(_ source: PowerSource?) -> Bool {
+        guard case .battery(let value) = source else { return false }
+        return !value.pluggedIn
+    }
+}

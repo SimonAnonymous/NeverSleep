@@ -10,6 +10,7 @@ struct SettingsSnapshot: Equatable, Codable {
     let launchAtLogin, approval, checking: Bool
     let count: Int?
     let renewals: Int
+    let batteryRenewals: Int
     let totals: String
     let message: String?
     let access: NoticePermission
@@ -22,6 +23,7 @@ struct SettingsSnapshot: Equatable, Codable {
         checking = m.checking
         count = m.count
         renewals = m.renewalCount
+        batteryRenewals = m.batteryRenewalCount
         totals = "\(m.totals.2) / \(m.totals.0) / \(m.totals.1)"
         message = m.settingsError
         access = m.notificationAccess

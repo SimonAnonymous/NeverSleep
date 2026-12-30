@@ -189,6 +189,45 @@ final class ActionSwitch: NSSwitch {
     @objc private func change() { handler(state == .on) }
 }
 
+/// Show the confirmed state even when the popover isn't the key window.
+/// Changing focus must not make an active session look disabled.
+final class LidSwitch: NSButton {
+    private var confirmed = false
+    private var handler: (Bool) -> Void = { _ in }
+
+    convenience init(_ on: Bool, _ handler: @escaping (Bool) -> Void) {
+        self.init(frame: .zero)
+        self.handler = handler
+        confirmed = on
+        title = ""
+        isBordered = false
+        setButtonType(.toggle)
+        state = on ? .on : .off
+        target = self
+        action = #selector(change)
+        setAccessibilityRole(.checkBox)
+        setAccessibilityLabel("合盖保持唤醒")
+        setAccessibilityValue(NSNumber(value: on))
+    }
+
+    @objc private func change() {
+        state = confirmed ? .on : .off
+        guard isEnabled, superview != nil else { return }
+        handler(!confirmed)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let track = bounds.insetBy(dx: 1, dy: 1)
+        let color = confirmed ? NSColor(rgb: 0x6752DB) : Palette.muted.withAlphaComponent(0.46)
+        color.setFill()
+        NSBezierPath(roundedRect: track, xRadius: 10, yRadius: 10).fill()
+        let size = track.height - 4
+        let x = confirmed ? track.maxX - size - 2 : track.minX + 2
+        NSColor.white.withAlphaComponent(isHighlighted ? 0.8 : 1).setFill()
+        NSBezierPath(ovalIn: NSRect(x: x, y: track.minY+2, width: size, height: size)).fill()
+    }
+}
+
 final class Aurora: Surface {
     var session: Session? { didSet { needsDisplay = true } }
     var counter = "" { didSet { needsDisplay = true } }

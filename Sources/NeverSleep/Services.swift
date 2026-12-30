@@ -31,7 +31,8 @@ final class BatteryMonitor: NSObject {
     private func schedule() {
         guard pending == nil else { return }
         pending = Task { [weak self] in
-            do { try await Task.sleep(for: .seconds(2)) } catch { return }
+            // Coalesce IOPS bursts while reacting promptly to an unplug.
+            do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
             self?.pending = nil
             self?.sample()
         }
@@ -115,9 +116,10 @@ final class LidClient {
     private var child: Process?
     private var input: FileHandle?
     private var initiated = false
-    private var inFlight = 0
+    private var replies = LidReplies()
+    var waiting: Bool { replies.waiting }
     private var timeout: Task<Void, Never>?
-    var onReply: ((LidStatus) -> Void)?
+    var onReply: ((LidCommand?, LidStatus) -> Void)?
 
     private func launch() throws {
         guard !initiated, let executable = Bundle.main.executableURL else { throw CocoaError(.executableNotLoadable) }
@@ -149,16 +151,16 @@ final class LidClient {
             if child == nil { try launch() }
             guard let input else { throw CocoaError(.fileWriteUnknown) }
             try input.write(contentsOf: Data([command.rawValue]))
-            inFlight += 1
+            replies.sent(command)
             timeout?.cancel()
             timeout = Task { [weak self] in
                 do { try await Task.sleep(for: .seconds(4)) } catch { return }
                 self?.finish()
-                self?.onReply?(.disconnected)
+                self?.onReply?(nil, .disconnected)
             }
         } catch {
             finish()
-            onReply?(.disconnected)
+            onReply?(nil, .disconnected)
         }
     }
 
@@ -166,17 +168,16 @@ final class LidClient {
         guard input != nil else { return }
         if reply == LidStatus.disconnected.rawValue {
             finish()
-            onReply?(.disconnected)
+            onReply?(nil, .disconnected)
             return
         }
-        inFlight -= 1
-        if inFlight == 0 {
-            timeout?.cancel()
-            onReply?(LidStatus(rawValue: reply) ?? .disconnected)
-        }
+        guard let command = replies.acknowledged() else { return }
+        timeout?.cancel()
+        onReply?(command, LidStatus(rawValue: reply) ?? .disconnected)
     }
 
     func finish() {
+        replies = LidReplies()
         timeout?.cancel()
         try? input?.close()
         input = nil

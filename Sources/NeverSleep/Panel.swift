@@ -28,6 +28,7 @@ private struct PanelState: Equatable {
     let settings: Preferences
     let battery: PowerSource?
     let lid: LidStatus
+    let lidMode: LidMode?
     let trial: LidTrial.Result?
     let sleepSeconds: Int?
     let busy, available, tracking, crowded: Bool
@@ -41,6 +42,7 @@ private struct PanelState: Equatable {
         settings = m.prefs
         battery = m.battery
         lid = m.lidStatus
+        lidMode = m.lidMode
         trial = m.lidTrial
         sleepSeconds = m.lidSleepSeconds
         busy = m.lidBusy
@@ -95,7 +97,7 @@ final class Panel: SessionView {
         let state = PanelState(model)
         guard state != current else { return }
         current = state
-        if confirming != model.session { confirming = nil }
+        if confirming != model.session || model.lidStatus == .restoreFailed { confirming = nil }
         subviews.forEach { $0.removeFromSuperview() }
         label("NeverSleep", x: 16, y: 16, width: 200, size: 15, weight: .bold)
         put(CommandButton("", symbol: "gearshape", help: "设置", action: settings), 285, 13, 26, 26)
@@ -111,7 +113,7 @@ final class Panel: SessionView {
         if let old = model.suspended, !old.expired(at: Date()) {
             label("上次会话意外中断", x: 16, y: y+4, width: 178)
             put(CommandButton("忽略", style: .tile) { [model] in model.discard() }, 208, y, 58, 26)
-            put(CommandButton("继续", style: .tile) { [model] in model.start(until: old.deadline) }, 274, y, 60, 26)
+            put(CommandButton("继续", style: .tile) { [model] in model.resume(old) }, 274, y, 60, 26)
             y += 39
         }
         if model.session == nil { addStartControls(&y) }
@@ -139,7 +141,7 @@ final class Panel: SessionView {
         }
         y += 46
         if model.session != nil || model.lidStatus.needsCleanup || model.lidBusy { addLid(&y) }
-        if model.battery == .unknown { addNote("电池读数不可用，低电量保护暂时失效。", &y) }
+        if model.battery == .unknown { addNote("电池读数不可用，低电量保护和电池合盖补发暂不可用。", &y) }
         if model.crowded { addNote("电源管理资源紧张（\(model.count ?? 0)），合盖功能已停用。请保存工作并重启。", &y) }
         if let warning = model.lidWarning { addNote(warning, &y) }
         if let message = model.message {
@@ -147,7 +149,11 @@ final class Panel: SessionView {
             y += notice(message, x: 17, y: y, width: 285, color: Palette.muted) + 12
         }
         if model.session != nil {
-            put(CommandButton("结束会话", symbol: "stop.fill", style: .primary) { [model] in model.stop() }, 18, y, 316, 35)
+            put(CommandButton("结束会话", symbol: "stop.fill", style: .primary) { [model] in
+                // A newly repositioned button must not catch the second click of a mode change.
+                if let event = NSApp.currentEvent, event.type == .leftMouseUp, event.clickCount > 1 { return }
+                model.stop()
+            }, 18, y, 316, 35)
             y += 49
         }
         let size = NSSize(width: 352, height: y + 4)
@@ -240,16 +246,31 @@ final class Panel: SessionView {
     }
 
     private func addLid(_ y: inout CGFloat) {
-        if confirming != nil && model.lidAllowed {
-            label("请选择本次合盖模式", x: 16, y: y+3, width: 300, weight: .semibold, color: Palette.selectedText)
-            y += 29
-            put(CommandButton("主动接管", style: .primary) { [weak self] in self?.choose(.takeOver) }, 18, y, 105, 30)
-            if model.lidStatus != .following {
-                put(CommandButton("自动跟随", style: .tile) { [weak self] in self?.choose(.automatic) }, 131, y, 105, 30)
+        if confirming != nil {
+            let currentMode = model.lidMode
+            let title = currentMode == nil ? "请选择本次合盖模式" : "切换合盖模式"
+            label(title, x: 16, y: y+3, width: 170, weight: .semibold, color: Palette.selectedText)
+            if let mode = currentMode {
+                let text = mode == .takeOver ? "当前：主动接管" : "当前：自动跟随"
+                label(text, x: 190, y: y+4, width: 144, size: 12, color: Palette.muted).alignment = .right
             }
-            put(CommandButton("取消", style: .tile) { [weak self] in self?.confirm() }, 244, y, 90, 30)
+            y += 29
+            for (i, mode) in [LidMode.takeOver, .automatic].enumerated() {
+                let title = mode == .takeOver ? "主动接管" : "自动跟随"
+                let selected = mode == currentMode
+                let button = CommandButton(title, symbol: selected ? "checkmark" : nil,
+                    style: selected || (currentMode == nil && mode == .takeOver) ? .primary : .tile) { [weak self] in
+                        self?.choose(mode)
+                    }
+                button.setAccessibilityValue(selected ? "当前模式" : "可选择")
+                button.isEnabled = model.lidAllowed
+                put(button, 18 + CGFloat(i)*113, y, 105, 30)
+            }
+            let cancel = CommandButton("取消", style: .tile) { [weak self] in self?.dismissChoice() }
+            cancel.keyEquivalent = "\u{1b}"
+            put(cancel, 244, y, 90, 30)
             y += 39
-            let warning = "主动接管会补发合盖请求，结束时清除共享设置。请先退出同类工具。自动跟随只在系统报告会睡眠时接管。合盖前请锁屏、保持通风，切勿装包。"
+            let warning = "主动接管支持电池供电，合盖后持续补发，结束时清除共享请求。请先退出同类工具。自动跟随仅按系统状态接管。合盖前请锁屏、保持通风，切勿装包。"
             y += notice(warning, x: 16, y: y, width: 318, color: Palette.muted) + 12
             return
         }
@@ -257,12 +278,14 @@ final class Panel: SessionView {
         if model.lidStatus == .restoreFailed {
             put(CommandButton("重试撤销", style: .tile) { [model] in model.setLid(.stop) }, 244, y, 90, 24)
         } else {
-            if model.lidStatus == .following && confirming == nil {
-                put(CommandButton("主动接管", style: .tile) { [weak self] in self?.confirm() }, 212, y, 76, 23)
-            } else if model.lidBusy || !model.lidOn {
+            if model.lidOn && !model.lidBusy {
+                let change = CommandButton("切换模式", style: .tile) { [weak self] in self?.confirm() }
+                change.isEnabled = model.lidAllowed
+                put(change, 212, y, 76, 23)
+            } else {
                 label(model.lidBusy ? "处理中" : model.checking ? "检测中" : "选择模式", x: 210, y: y+4, width: 78, size: 12, color: Palette.muted).alignment = .right
             }
-            let toggle = ActionSwitch("合盖保持唤醒", model.lidOn) { [weak self] enabled in
+            let toggle = LidSwitch(model.lidOn) { [weak self] enabled in
                 if enabled { self?.confirm() } else { self?.model.setLid(.stop) }
             }
             toggle.isEnabled = !model.lidBusy && (model.lidOn || model.lidAllowed)
@@ -273,10 +296,16 @@ final class Panel: SessionView {
             addNote("电源连接数暂不可用，请在设置的诊断区刷新后重试。", &y)
         }
         if model.lidOn && !model.lidBusy {
-            let following = model.lidStatus == .following
-            label(following ? "自动跟随中 · 尚未接管" : "已提交合盖防休眠请求", x: 16, y: y, width: 316, size: 12,
+            let mode = model.lidMode == .takeOver ? "主动接管" : "自动跟随"
+            let result = model.lidStatus == .following ? "沿用系统设置" : "已提交合盖防休眠请求"
+            label(mode + " · " + result, x: 16, y: y, width: 316, size: 12,
                   weight: .medium, color: Palette.selectedText)
             y += 23
+            if model.lidMode == .takeOver && BatteryLidPolicy.usesBattery(model.battery) {
+                let cutoff = model.prefs.lowBattery ? "低于 \(model.prefs.threshold)% 自动停止" : "低电量保护已关闭"
+                label("电池供电 · 合盖持续补发 · " + cutoff, x: 16, y: y, width: 318, size: 12, color: Palette.muted)
+                y += 23
+            }
             switch model.lidTrial {
             case .slept:
                 let detail = model.lidSleepSeconds.map { "系统睡眠了 \($0) 秒" } ?? "检测到系统睡眠"
@@ -292,14 +321,25 @@ final class Panel: SessionView {
     }
 
     private func confirm() {
-        confirming = confirming == nil ? model.session : nil
+        guard confirming == nil, model.lidAllowed else { return }
+        confirming = model.session
         current = nil
         refresh()
     }
 
-    private func choose(_ command: LidCommand) {
+    private func dismissChoice() {
+        guard confirming != nil else { return }
+        confirming = nil
+        current = nil
+        refresh()
+    }
+
+    private func choose(_ mode: LidMode) {
         guard let confirming, confirming == model.session, model.lidAllowed else { return }
+        if mode == model.lidMode { dismissChoice(); return }
         self.confirming = nil
-        model.setLid(command)
+        model.setLid(mode.command)
+        current = nil
+        refresh()
     }
 }
