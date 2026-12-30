@@ -121,12 +121,9 @@ final class Panel: SessionView {
         y += 15
         label("保持唤醒", x: 16, y: y, width: 120, size: 12, weight: .medium, color: Palette.muted)
         if case .battery(let battery) = model.battery {
-            let icon = battery.pluggedIn ? "powerplug" : "battery.75"
-            let batteryView = NSImageView()
-            batteryView.image = NSImage(systemSymbolName: icon, accessibilityDescription: battery.pluggedIn ? "已接电" : "电池")
-            batteryView.contentTintColor = Palette.muted
-            put(batteryView, 266, y-1, 21, 18)
-            label("\(battery.percent)%", x: 288, y: y, width: 47, size: 12, color: Palette.muted).alignment = .right
+            let charge = label("剩余电量：\(battery.percent)%", x: 173, y: y, width: 161, size: 12, color: Palette.muted)
+            charge.alignment = .right
+            charge.toolTip = battery.pluggedIn ? "已接电" : "电池供电"
         }
         y += 29
         for (i, kind) in Kind.allCases.enumerated() {

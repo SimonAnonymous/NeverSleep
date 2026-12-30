@@ -5,6 +5,7 @@ import WakeCore
 final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private var popover: NSPopover?
+    private var anchor: MenuBarAnchor?
     private let model: Model = {
         #if DEBUG
         if CommandLine.arguments.contains("--check-ui"), let sandbox = UserDefaults(suiteName: "io.github.SimonAnonymous.NeverSleep.UITest") {
@@ -67,7 +68,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     @objc private func togglePanel() {
         if let popover, popover.isShown { popover.performClose(nil); return }
-        guard let button = item.button else { return }
+        guard let button = item.button, button.window != nil else { return }
         model.reconcile()
         model.panelVisible = true
         let popover = NSPopover()
@@ -89,6 +90,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         NSApp.activate(ignoringOtherApps: true)
         popover.appearance = NSApp.effectiveAppearance
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        if popover.isShown {
+            anchor = MenuBarAnchor(button: button, popover: popover)
+        } else {
+            model.panelVisible = false
+            self.popover = nil
+        }
     }
 
     private func openSettings() {
@@ -98,6 +105,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     func popoverDidClose(_ note: Notification) {
         guard let closed = note.object as? NSPopover, closed === popover else { return }
+        anchor = nil
         model.panelVisible = false
         closed.contentViewController = nil
         popover = nil
@@ -233,6 +241,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         return model.lidMode == .automatic && model.renewalCount == stopped
     }
 
+    /// Move only the test app's own status window, leaving the user's item order intact.
+    private func exerciseAnchor(_ shown: NSPopover, host: NSViewController) async -> Bool {
+        guard let button = item.button, let window = button.window, let screen = window.screen,
+              let panel = host.view.window else { return false }
+        let origin = window.frame.origin
+        let title = button.title
+        defer {
+            button.title = title
+            window.setFrameOrigin(origin)
+        }
+        let target = screen.frame.minX + screen.frame.width * (origin.x > screen.frame.midX ? 0.32 : 0.68)
+        window.setFrameOrigin(NSPoint(x: target, y: origin.y))
+        try? await Task.sleep(for: .milliseconds(200))
+        let icon = window.convertToScreen(button.convert(button.bounds, to: nil))
+        let offset = abs(panel.frame.midX - icon.midX)
+        print("anchor shift:", abs(window.frame.minX - origin.x), "error:", offset)
+        let moved = abs(window.frame.minX - origin.x) > 100 && offset <= 1
+        window.setFrameOrigin(origin)
+        try? await Task.sleep(for: .milliseconds(180))
+        button.title = " 01:23:45"
+        try? await Task.sleep(for: .milliseconds(250))
+        let expanded = button.bounds.width > icon.width && shown.positioningRect == button.bounds
+        button.title = title
+        try? await Task.sleep(for: .milliseconds(250))
+        let restored = shown.positioningRect == button.bounds && button.bounds.width == icon.width
+        print("anchor resize:", expanded, restored)
+        return moved && expanded && restored && popover === shown && shown.isShown &&
+            shown.contentViewController === host && host.view.window === panel && model.panelVisible
+    }
+
+    private func checkChargeLabel(_ view: NSView) -> Bool {
+        guard case .battery(let reading) = model.battery else { return model.battery == .noBattery }
+        let labels = view.subviews.compactMap { $0 as? NSTextField }
+        guard let label = labels.first(where: { $0.stringValue == "剩余电量：\(reading.percent)%" }) else { return false }
+        return label.alignment == .right && label.intrinsicContentSize.width <= label.frame.width &&
+            !view.subviews.contains { $0 is NSImageView }
+    }
+
     private func checkUI() {
         Task {
             try? await Task.sleep(for: .seconds(1))
@@ -241,6 +287,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             guard let popover, let host = popover.contentViewController else { NSApp.terminate(nil); return }
             snapshotView(host.view, "idle")
             print("status item:", item.isVisible, "popover:", popover.isShown, "size:", host.view.bounds)
+            print("anchor follow:", await exerciseAnchor(popover, host: host))
             for mode in 1...2 {
                 model.mode = mode
                 try? await Task.sleep(for: .milliseconds(220))
@@ -252,6 +299,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             try? await Task.sleep(for: .seconds(1))
             print("running:", model.totals, "battery:", model.battery != nil, "health:", model.count ?? -1)
             snapshotView(host.view, "active")
+            print("charge label:", checkChargeLabel(host.view))
             model.authorizationResult(.unavailable, requested: true)
             print("notification isolated:", !model.prefs.notify && model.message == nil && model.lidWarning == nil)
             let toggle = host.view.subviews.compactMap { $0 as? LidSwitch }.first

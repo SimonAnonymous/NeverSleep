@@ -28,6 +28,8 @@ wait "$pid"
 trap - EXIT
 cat .build/ui.log
 grep -q 'status item: true popover: true' .build/ui.log
+grep -q 'anchor follow: true' .build/ui.log
+grep -q 'charge label: true' .build/ui.log
 grep -q 'running: (3, 0, 3)' .build/ui.log
 grep -q 'expired: true totals: (3, 3, 0)' .build/ui.log
 grep -q 'settings: true' .build/ui.log
