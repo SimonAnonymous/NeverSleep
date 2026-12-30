@@ -1,78 +1,136 @@
-import SwiftUI
+import AppKit
 import ServiceManagement
 import WakeCore
 
-struct SettingsView: View {
-    @ObservedObject var model: Model
-    @Environment(\.colorScheme) private var scheme
-    private var palette: Palette { Palette(scheme: scheme) }
+final class SettingsView: Surface {
+    private let newPreset = NSTextField()
+    private let renewals = NSTextField(labelWithString: "")
+    private var model: SettingsSnapshot
+    private let send: (SettingsEdit) -> Void
+    private var showInputError = false
 
-    var body: some View {
-        Form {
-            Section("通用") {
-                Toggle("登录时启动", isOn: Binding(
-                    get: { model.login == .enabled || model.login == .requiresApproval }, set: model.setLogin))
-                if model.login == .requiresApproval {
-                    Button("在系统设置中允许登录项") { SMAppService.openSystemSettingsLoginItems() }
-                }
-                Toggle("开始和结束时通知",
-                       isOn: Binding(get: { model.prefs.notify }, set: model.notifications))
-                Toggle("菜单栏显示倒计时", isOn: $model.prefs.showMenuTime)
-                Toggle("在程序坞中显示", isOn: $model.prefs.showDock)
-                if model.prefs.showDock {
-                    Toggle("程序坞显示剩余时间", isOn: $model.prefs.showDockTime)
-                }
-            }
-            Section("电池保护") {
-                Toggle("使用电池且电量过低时结束会话", isOn: $model.prefs.lowBattery)
-                if model.prefs.lowBattery {
-                    Stepper("电量低于 \(model.prefs.threshold)%", value: $model.prefs.threshold, in: 5...95, step: 5)
-                }
-            }
-            Section("快速开始 · 最多 8 个预设") {
-                if !model.prefs.presets.isEmpty {
-                    LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: 4)) {
-                        ForEach(model.prefs.presets, id: \.self) { n in
-                            Button {
-                                model.prefs.presets.removeAll { $0 == n }
-                            } label: {
-                                HStack {
-                                    Text(duration(n)).foregroundStyle(palette.accent).lineLimit(1).minimumScaleFactor(0.7)
-                                    Image(systemName: "xmark.circle.fill").foregroundStyle(palette.muted)
-                                }.frame(maxWidth: .infinity)
-                            }
-                            .buttonStyle(.borderless).help("移除预设")
-                        }
-                    }
-                }
-                HStack {
-                    TextField("分钟", value: $model.newPreset, format: .number.grouping(.never))
-                    Button("添加") {
-                        model.prefs.presets = (model.prefs.presets + [model.newPreset]).sorted()
-                    }.disabled(!(1...10080).contains(model.newPreset) || model.prefs.presets.contains(model.newPreset) ||
-                               model.prefs.presets.count >= 8)
-                }
-            }
-            Section("诊断") {
-                LabeledContent("RootDomainUserClient") {
-                    Text(model.checking ? "…" : (model.count.map(String.init) ?? "读取失败"))
-                    Button { model.checkHealth() } label: { Image(systemName: "arrow.clockwise") }
-                        .disabled(model.checking).help("刷新")
-                }
-                LabeledContent("断言 · 持有 / 创建 / 释放",
-                               value: "\(model.totals.2) / \(model.totals.0) / \(model.totals.1)")
-                LabeledContent("本次会话合盖请求补发次数", value: String(model.renewalCount))
-                Text("合盖模式仅在当前会话中手动开启。整机连接数达到 900 或无法读取计数时不允许开启。")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-            if let message = model.message, message.hasPrefix("操作未完成") || message.hasPrefix("请在系统设置") {
-                Text(message).foregroundStyle(.orange)
-            }
+    init(snapshot: SettingsSnapshot, send: @escaping (SettingsEdit) -> Void) {
+        self.model = snapshot
+        self.send = send
+        super.init(frame: NSRect(x: 0, y: 0, width: 465, height: 1))
+        newPreset.integerValue = 45
+        newPreset.placeholderString = "1 至 10080"
+        newPreset.setAccessibilityLabel("分钟")
+        newPreset.target = self
+        newPreset.action = #selector(addPreset)
+        renewals.alignment = .right
+        renewals.textColor = Palette.muted
+        refresh()
+    }
+    required init?(coder: NSCoder) { nil }
+
+    private func group(_ title: String, _ y: CGFloat, _ height: CGFloat) -> CGFloat {
+        label(title, x: 20, y: y, width: 390, size: 13, weight: .semibold)
+        let surface = Surface()
+        surface.fill = Palette.surface
+        surface.radius = 10
+        put(surface, 20, y+25, 425, height)
+        return y+25
+    }
+
+    func update(_ snapshot: SettingsSnapshot) {
+        let prior = model
+        model = snapshot
+        renewals.stringValue = String(snapshot.renewals)
+        if prior.prefs != snapshot.prefs || prior.launchAtLogin != snapshot.launchAtLogin ||
+            prior.approval != snapshot.approval || prior.message != snapshot.message ||
+            prior.checking != snapshot.checking || prior.count != snapshot.count || prior.totals != snapshot.totals {
+            refresh()
         }
-        .formStyle(.grouped).frame(width: 465, height: 650)
-        .scrollContentBackground(.hidden)
-        .background(palette.canvas)
-        .tint(palette.control)
-        .environment(\.locale, Locale(identifier: "zh_Hans_CN"))
+    }
+
+    private func refresh() {
+        renewals.stringValue = String(model.renewals)
+        let editing = newPreset.currentEditor() != nil
+        if editing { window?.makeFirstResponder(nil) }
+        subviews.forEach { $0.removeFromSuperview() }
+        let extra: CGFloat = model.prefs.showDock ? 1 : 0
+        let approval: CGFloat = model.approval ? 1 : 0
+        var y = group("通用", 18, (4 + extra + approval)*34)
+        func option(_ text: String, value: Bool, action: @escaping (Bool) -> Void) {
+            label(text, x: 30, y: y+8, width: 340)
+            put(ActionSwitch(text, value, action), 395, y+6, 39, 22)
+            y += 34
+        }
+        option("登录时启动", value: model.launchAtLogin) { [send] in send(.login($0)) }
+        if approval == 1 {
+            put(CommandButton("在系统设置中允许登录项", style: .tile) { SMAppService.openSystemSettingsLoginItems() }, 31, y+2, 230, 28)
+            y += 34
+        }
+        option("开始和结束时通知", value: model.prefs.notify) { [send] in send(.notify($0)) }
+        option("菜单栏显示倒计时", value: model.prefs.showMenuTime) { [send] in send(.menuTime($0)) }
+        option("在程序坞中显示", value: model.prefs.showDock) { [send] in send(.dock($0)) }
+        if model.prefs.showDock {
+            option("程序坞显示剩余时间", value: model.prefs.showDockTime) { [send] in send(.dockTime($0)) }
+        }
+        y = group("电池保护", y+15, model.prefs.lowBattery ? 68 : 34)
+        option("使用电池且电量过低时结束会话", value: model.prefs.lowBattery) { [send] in send(.lowBattery($0)) }
+        if model.prefs.lowBattery {
+            label("电量低于 \(model.prefs.threshold)%", x: 30, y: y+8, width: 320)
+            let spin = NSStepper()
+            spin.minValue = 5
+            spin.maxValue = 95
+            spin.increment = 5
+            spin.valueWraps = false
+            spin.integerValue = model.prefs.threshold
+            spin.target = self
+            spin.action = #selector(threshold(_:))
+            spin.setAccessibilityLabel("电池阈值")
+            put(spin, 413, y+3, 18, 28)
+            y += 34
+        }
+        let rows = CGFloat((model.prefs.presets.count+3)/4)
+        y = group("快速开始 · 最多 8 个预设", y+15, 45+rows*30)
+        for (i,n) in model.prefs.presets.enumerated() {
+            let button = CommandButton(duration(n) + "  ×", help: "移除预设") { [send] in
+                send(.remove(n))
+            }
+            button.selected = true
+            put(button, 25+CGFloat(i%4)*103, y+5+CGFloat(i/4)*30, 103, 27)
+        }
+        y += rows*30
+        label("分钟", x: 30, y: y+13, width: 42)
+        put(newPreset, 82, y+9, 78, 25)
+        if showInputError { label("请填 1 至 10080 的新时长", x: 168, y: y+14, width: 170, size: 11, color: Palette.muted) }
+        let add = CommandButton("添加", style: .tile) { [weak self] in self?.addPreset() }
+        add.isEnabled = model.prefs.presets.count < 8
+        put(add, 361, y+9, 71, 25)
+        y += 45
+        y = group("诊断", y+15, 135)
+        label("RootDomainUserClient", x: 30, y: y+9, width: 270)
+        let count = model.checking ? "…" : (model.count.map(String.init) ?? "读取失败")
+        label(count, x: 296, y: y+9, width: 100, color: Palette.muted).alignment = .right
+        put(CommandButton("", symbol: "arrow.clockwise", help: "刷新") { [send] in send(.refresh) },
+            403, y+4, 27, 27).isEnabled = !model.checking
+        label("断言 · 持有 / 创建 / 释放", x: 30, y: y+40, width: 257)
+        label(model.totals, x: 290, y: y+40,
+              width: 142, color: Palette.muted).alignment = .right
+        label("本次会话合盖请求补发次数", x: 30, y: y+69, width: 308)
+        put(renewals, 345, y+69, 87, 20)
+        _ = notice("合盖模式仅在当前会话中手动开启。整机连接数达到 900 或无法读取计数时不允许开启。",
+                   x: 30, y: y+94, width: 404, color: Palette.muted)
+        y += 144
+        if let message = model.message, message.hasPrefix("操作未完成") || message.hasPrefix("请在系统设置") {
+            y += notice(message, x: 22, y: y, width: 420, color: .systemOrange)
+        }
+        setFrameSize(NSSize(width: 465, height: y+14))
+        if editing { window?.makeFirstResponder(newPreset) }
+    }
+
+    @objc private func threshold(_ spin: NSStepper) { send(.threshold(spin.integerValue)) }
+    @objc private func addPreset() {
+        guard model.prefs.presets.count < 8 else { return }
+        if let n = Int(newPreset.stringValue), (1...10080).contains(n), !model.prefs.presets.contains(n) {
+            showInputError = false
+            send(.add(n))
+        } else {
+            showInputError = true
+            refresh()
+        }
     }
 }

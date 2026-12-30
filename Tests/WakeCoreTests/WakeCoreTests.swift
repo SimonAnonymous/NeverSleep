@@ -334,3 +334,44 @@ private func temporaryFile() -> URL {
     #expect(SleepEvidence(sleep: 1, wake: 3, reason: "Software Sleep").lidSleep(since: 0) == nil)
     #expect(SleepEvidence(sleep: 3, wake: 1, reason: "Clamshell Sleep").lidSleep(since: 0) == nil)
 }
+
+@Test func hiddenCountdownDoesNotNeedATicker() {
+    var prefs = Preferences()
+    #expect(prefs.needsClock(panelVisible: false))
+    prefs.showMenuTime = false
+    #expect(!prefs.needsClock(panelVisible: false))
+    #expect(prefs.needsClock(panelVisible: true))
+    prefs.showDock = true
+    #expect(prefs.needsClock(panelVisible: false))
+    prefs.showDockTime = false
+    #expect(!prefs.needsClock(panelVisible: false))
+}
+
+@Test func adaptiveChecksNeverMissTheFirstPauseAfterLongIdle() {
+    // Sweep all possible phases of a final input after the slowest sample.
+    // Allow the full 25 ms scheduling tolerance on every step.
+    for ms in 0...725 {
+        var gate = LidRefresh()
+        var now = Double(ms) / 1000
+        var sends = 0
+        while now < 1.15 {
+            if gate.due(at: now, idle: now) { sends += 1 }
+            now += LidRefresh.samplingDelay(idle: now) + 0.025
+        }
+        #expect(sends == 1)
+    }
+}
+
+@Test func idleBackoffDoesNotSuppressFreshChanges() {
+    #expect(LidRefresh.samplingDelay(idle: 300) > LidRefresh.fastSample)
+    #expect(LidRefresh.samplingDelay(idle: 0.20) == LidRefresh.fastSample)
+    #expect(LidRefresh.samplingDelay(idle: nil) == LidRefresh.fastSample)
+    #expect(LidRefresh.samplingDelay(idle: .nan) == LidRefresh.fastSample)
+    var gate = LidRefresh()
+    gate.changed(at: 200)
+    #expect(gate.due(at: 200.375, idle: 500) == true)
+    gate.changed(at: 200.4)
+    #expect(gate.due(at: 200.775, idle: 500) == false)
+    #expect(gate.due(at: 200.935, idle: 500) == true)
+    #expect(gate.due(at: 400, idle: 700) == false)
+}

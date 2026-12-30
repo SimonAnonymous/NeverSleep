@@ -1,11 +1,10 @@
 import AppKit
-import SwiftUI
 import WakeCore
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-    private let popover = NSPopover()
+    private var popover: NSPopover?
     private let model: Model = {
         #if DEBUG
         if CommandLine.arguments.contains("--check-ui"), let sandbox = UserDefaults(suiteName: "io.github.SimonAnonymous.NeverSleep.UITest") {
@@ -15,7 +14,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         #endif
         return Model()
     }()
-    private var settings: NSWindow?
+    private let settings = SettingsBridge()
     private var lastDock: Bool?
     private var lastActive: Bool?
 
@@ -26,11 +25,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if CommandLine.arguments.contains("--dark") { NSApp.appearance = NSAppearance(named: .darkAqua) }
         }
         #endif
-        let panel = Panel(model: model, settings: { [weak self] in self?.openSettings() })
-        let host = NSHostingController(rootView: panel)
-        host.sizingOptions = [.preferredContentSize]
-        popover.contentViewController = host
-        popover.behavior = .transient
         item.button?.target = self
         item.button?.action = #selector(togglePanel)
         item.button?.imagePosition = .imageLeading
@@ -42,7 +36,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             model, selector: #selector(Model.reconcile), name: .NSSystemClockDidChange, object: nil)
         render()
         #if DEBUG
-        if ProcessInfo.processInfo.arguments.contains("--check-ui") { checkUI(host: host) }
+        if CommandLine.arguments.contains("--check-ui") {
+            if CommandLine.arguments.contains("--profile-ui") { profileUI() }
+            else { checkUI() }
+        }
         #endif
     }
 
@@ -61,33 +58,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             item.button?.toolTip = active ? "正在保持唤醒" : "NeverSleep"
         }
         let countdown = model.session?.deadline != nil
-        item.button?.title = countdown && model.prefs.showMenuTime ? " " + model.time : ""
+        let title = countdown && model.prefs.showMenuTime ? " " + model.time : ""
+        if item.button?.title != title { item.button?.title = title }
         let badge = model.prefs.showDock && model.prefs.showDockTime && active ? model.time : nil
         if NSApp.dockTile.badgeLabel != badge { NSApp.dockTile.badgeLabel = badge }
     }
 
     @objc private func togglePanel() {
-        if popover.isShown { popover.performClose(nil); return }
+        if let popover, popover.isShown { popover.performClose(nil); return }
         guard let button = item.button else { return }
         model.reconcile()
+        model.panelVisible = true
+        let popover = NSPopover()
+        self.popover = popover
+        popover.delegate = self
+        popover.animates = false
+        let panel = Panel(model: model, settings: { [weak self] in self?.openSettings() })
+        let host = NSViewController()
+        host.view = panel
+        host.preferredContentSize = panel.frame.size
+        panel.resized = { [weak popover] size in popover?.contentSize = size }
+        popover.contentViewController = host
+        popover.behavior = .transient
         NSApp.activate(ignoringOtherApps: true)
         popover.appearance = NSApp.effectiveAppearance
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
     }
 
     private func openSettings() {
-        popover.performClose(nil)
-        model.refreshLogin()
-        if settings == nil {
-            let window = NSWindow(contentViewController: NSHostingController(rootView: SettingsView(model: model)))
-            window.title = "NeverSleep 设置"
-            window.styleMask = [.titled, .closable, .miniaturizable]
-            window.isReleasedWhenClosed = false
-            window.center()
-            settings = window
-        }
-        NSApp.activate(ignoringOtherApps: true)
-        settings?.makeKeyAndOrderFront(nil)
+        popover?.performClose(nil)
+        settings.open(model)
+    }
+
+    func popoverDidClose(_ note: Notification) {
+        guard let closed = note.object as? NSPopover, closed === popover else { return }
+        model.panelVisible = false
+        closed.contentViewController = nil
+        popover = nil
     }
 
     func applicationDidBecomeActive(_ notification: Notification) { model.refreshLogin() }
@@ -95,63 +102,109 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if !flag { togglePanel() }
         return true
     }
-    func applicationWillTerminate(_ notification: Notification) { model.stop(quitting: true) }
+    func applicationWillTerminate(_ notification: Notification) {
+        settings.close()
+        model.stop(quitting: true)
+    }
 
     #if DEBUG
-    private func checkUI(host: NSHostingController<Panel>) {
+    private func profileUI() {
+        Task {
+            if !model.prefs.protections.contains(.disk) { model.toggle(.disk) }
+            model.start(until: nil)
+            model.setLid(.takeOver)
+            try? await Task.sleep(for: .seconds(1))
+            for _ in 0..<3 {
+                togglePanel()
+                try? await Task.sleep(for: .milliseconds(500))
+                openSettings()
+                try? await Task.sleep(for: .milliseconds(500))
+                settings.close()
+                try? await Task.sleep(for: .milliseconds(500))
+            }
+            print("closed:", !settings.visible, popover == nil)
+            try? await Task.sleep(for: .seconds(65))
+            print("active:", model.totals, "renewed:", model.renewalCount)
+            NSApp.terminate(nil)
+        }
+    }
+
+    private func checkUI() {
         Task {
             try? await Task.sleep(for: .seconds(1))
             togglePanel()
             try? await Task.sleep(for: .milliseconds(500))
-            snapshot(host.view, "idle")
+            guard let popover, let host = popover.contentViewController else { NSApp.terminate(nil); return }
+            snapshotView(host.view, "idle")
             print("status item:", item.isVisible, "popover:", popover.isShown, "size:", host.view.bounds)
             for mode in 1...2 {
                 model.mode = mode
                 try? await Task.sleep(for: .milliseconds(220))
-                snapshot(host.view, "mode-\(mode)")
+                snapshotView(host.view, "mode-\(mode)")
             }
             model.mode = 0
             if !model.prefs.protections.contains(.disk) { model.toggle(.disk) }
             model.start(until: Date().addingTimeInterval(6))
             try? await Task.sleep(for: .seconds(1))
             print("running:", model.totals, "battery:", model.battery != nil, "health:", model.count ?? -1)
-            snapshot(host.view, "active")
+            snapshotView(host.view, "active")
             model.setLid(.automatic)
             try? await Task.sleep(for: .milliseconds(500))
             print("follow:", model.lidStatus == .following, "monitor:", model.trackingAvailable)
-            snapshot(host.view, "following")
+            snapshotView(host.view, "following")
             model.setLid(.takeOver)
             try? await Task.sleep(for: .milliseconds(500))
             print("takeover:", model.lidStatus == .requested)
-            snapshot(host.view, "requested")
+            snapshotView(host.view, "requested")
             try? await Task.sleep(for: .seconds(2))
             print("renewed:", model.renewalCount > 0)
             try? await Task.sleep(for: .seconds(3))
             print("lid stopped:", model.lidStatus == .off && !model.lidBusy)
             print("expired:", model.session == nil, "totals:", model.totals)
             openSettings()
-            try? await Task.sleep(for: .milliseconds(500))
-            if let view = settings?.contentView { snapshot(view, "settings") }
-            print("settings:", settings?.isVisible == true)
+            for _ in 0..<50 where !settings.visible {
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+            print("settings:", settings.visible)
+            settings.close()
+            model.prefs.showMenuTime = false
+            model.prefs.showDock = false
+            model.start(until: Date().addingTimeInterval(1.5))
+            print("clock hidden:", !model.countdownRunning && model.session != nil)
+            try? await Task.sleep(for: .seconds(2))
+            print("hidden expired:", model.session == nil && model.totals.2 == 0)
             NSApp.terminate(nil)
         }
     }
-    private func snapshot(_ view: NSView, _ name: String) {
-        let size = view.bounds
-        guard let bitmap = view.bitmapImageRepForCachingDisplay(in: size) else { return }
-        view.cacheDisplay(in: size, to: bitmap)
-        guard let context = NSGraphicsContext(bitmapImageRep: bitmap) else { return }
-        NSGraphicsContext.saveGraphicsState()
-        NSGraphicsContext.current = context
-        view.effectiveAppearance.performAsCurrentDrawingAppearance {
-            NSColor.windowBackgroundColor.setFill()
-            size.fill(using: .destinationOver)
-        }
-        NSGraphicsContext.restoreGraphicsState()
-        try? bitmap.representation(using: .png, properties: [:])?
-            .write(to: URL(fileURLWithPath: ".build/" + name + ".png"))
-    }
     #endif
+}
+
+#if DEBUG
+@MainActor
+func snapshotView(_ view: NSView, _ name: String) {
+    let size = view.bounds
+    guard let bitmap = view.bitmapImageRepForCachingDisplay(in: size) else { return }
+    view.cacheDisplay(in: size, to: bitmap)
+    guard let context = NSGraphicsContext(bitmapImageRep: bitmap) else { return }
+    NSGraphicsContext.saveGraphicsState()
+    NSGraphicsContext.current = context
+    view.effectiveAppearance.performAsCurrentDrawingAppearance {
+        NSColor.windowBackgroundColor.setFill()
+        size.fill(using: .destinationOver)
+    }
+    NSGraphicsContext.restoreGraphicsState()
+    try? bitmap.representation(using: .png, properties: [:])?
+        .write(to: URL(fileURLWithPath: ".build/" + name + ".png"))
+}
+#endif
+
+signal(SIGPIPE, SIG_IGN)
+if CommandLine.arguments.contains("--settings-ui") {
+    let app = NSApplication.shared
+    let settings = SettingsDelegate()
+    app.delegate = settings
+    app.run()
+    exit(0)
 }
 
 #if DEBUG
@@ -160,7 +213,6 @@ let instanceFile = CommandLine.arguments.contains("--check-ui") ? "ui-test.lock"
 let instanceFile = "instance.lock"
 #endif
 guard let lock = Storage.lock(instanceFile) else { exit(0) }
-signal(SIGPIPE, SIG_IGN)
 let app = NSApplication.shared
 let delegate = AppDelegate()
 app.delegate = delegate

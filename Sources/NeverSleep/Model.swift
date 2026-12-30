@@ -24,8 +24,6 @@ final class Model: NSObject, ObservableObject {
     @Published var mode = 0
     @Published var minutes = 45
     @Published var end = Date().addingTimeInterval(3600)
-    @Published var confirmLid = false
-    @Published var newPreset = 45
     @Published var message: String?
     @Published var lidWarning: String?
     @Published var prefs: Preferences {
@@ -33,6 +31,9 @@ final class Model: NSObject, ObservableObject {
     }
 
     var render: (() -> Void)?
+    var panelVisible = false {
+        didSet { if panelVisible != oldValue { updateCountdown() } }
+    }
     private let defaults: UserDefaults
     private let notices = Notices()
     private let lid = LidClient()
@@ -41,6 +42,9 @@ final class Model: NSObject, ObservableObject {
     private var assertions = Assertions(SystemDriver())
     private var deadlineTimer: Timer?
     private var uiTimer: Timer?
+    #if DEBUG
+    var countdownRunning: Bool { uiTimer?.isValid == true }
+    #endif
     private var healthTimer: Timer?
     private var settingsTask: Task<Void, Never>?
     private var recovering = false
@@ -167,6 +171,7 @@ final class Model: NSObject, ObservableObject {
                 configureBattery()
             }
         }
+        updateCountdown()
         render?()
     }
 
@@ -196,7 +201,7 @@ final class Model: NSObject, ObservableObject {
         configureBattery()
         guard session != nil else { return }
         if next.deadline != nil {
-            uiTimer = timer(1, #selector(tick), tolerance: 0.15)
+            updateCountdown()
             scheduleDeadline()
         }
         healthTimer = timer(300, #selector(refreshHealth), tolerance: 15)
@@ -230,8 +235,22 @@ final class Model: NSObject, ObservableObject {
 
     @objc private func refreshHealth() { checkHealth() }
 
+    private func updateCountdown() {
+        let showTime = prefs.needsClock(panelVisible: panelVisible)
+        if session?.deadline != nil && showTime {
+            if uiTimer == nil {
+                tick()
+                uiTimer = timer(1, #selector(tick), tolerance: 0.15)
+            }
+        } else {
+            uiTimer?.invalidate()
+            uiTimer = nil
+        }
+    }
+
     @objc private func tick() {
-        time = session?.countdown(at: Date()) ?? ""
+        let value = session?.countdown(at: Date()) ?? ""
+        if time != value { time = value }
         render?()
     }
 
@@ -264,7 +283,6 @@ final class Model: NSObject, ObservableObject {
 
     func stop(reason: String? = nil, quitting: Bool = false) {
         let wasRunning = session != nil
-        confirmLid = false
         for timer in [uiTimer, deadlineTimer, healthTimer] { timer?.invalidate() }
         uiTimer = nil
         deadlineTimer = nil
@@ -288,7 +306,10 @@ final class Model: NSObject, ObservableObject {
         render?()
     }
 
-    func refreshLogin() { login = SMAppService.mainApp.status }
+    func refreshLogin() {
+        let status = SMAppService.mainApp.status
+        if status != login { login = status }
+    }
     func setLogin(_ enabled: Bool) {
         do {
             if enabled { try SMAppService.mainApp.register() }

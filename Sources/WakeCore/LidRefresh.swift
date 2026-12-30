@@ -4,6 +4,12 @@ import Foundation
 /// assertion ends. Coalesce a burst of input or display changes into one
 /// trailing update. Idle sampling alone must never trigger repeat writes.
 public struct LidRefresh {
+    public static let fastSample: TimeInterval = 0.25
+    public static func samplingDelay(idle: TimeInterval?) -> TimeInterval {
+        guard let idle, idle.isFinite, idle >= 2 else { return fastSample }
+        return 0.70
+    }
+
     private var latestInput: TimeInterval?
     private var pending: TimeInterval?
     private var lastRenew: TimeInterval?

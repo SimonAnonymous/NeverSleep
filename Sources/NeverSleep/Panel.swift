@@ -1,4 +1,4 @@
-import SwiftUI
+import AppKit
 import WakeCore
 
 extension Kind {
@@ -22,219 +22,277 @@ func duration(_ minutes: Int) -> String {
     minutes % 60 == 0 ? "\(minutes / 60) 小时" : "\(minutes) 分钟"
 }
 
-struct Panel: View {
-    @ObservedObject var model: Model
-    let settings: () -> Void
-    @Environment(\.colorScheme) private var scheme
-    private let cn = Locale(identifier: "zh_Hans_CN")
-    private var palette: Palette { Palette(scheme: scheme) }
+/// Identity of the content below the clock. A clock tick alone only repaints the clock.
+private struct PanelState: Equatable {
+    let session, suspended: Session?
+    let settings: Preferences
+    let battery: PowerSource?
+    let lid: LidStatus
+    let trial: LidTrial.Result?
+    let sleepSeconds: Int?
+    let busy, available, tracking, crowded: Bool
+    let count: Int?
+    let mode: Int
+    let warning, message: String?
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 15) {
-            HStack {
-                Text("NeverSleep").font(.system(size: 15, weight: .bold, design: .rounded)).foregroundStyle(palette.foreground)
-                Spacer()
-                Button(action: settings) { Image(systemName: "gearshape") }
-                    .help("设置").keyboardShortcut(",")
-                Button { NSApp.terminate(nil) } label: { Image(systemName: "power") }
-                    .help("退出").keyboardShortcut("q")
-            }
-            .buttonStyle(.plain).foregroundStyle(palette.muted)
-            hero
-            if let old = model.suspended, !old.expired(at: Date()) {
-                HStack {
-                    Text("上次会话意外中断")
-                    Spacer()
-                    Button("忽略") { model.discard() }
-                    Button("继续") { model.start(until: old.deadline) }
-                }.controlSize(.small)
-            }
-            if model.session == nil { startControls }
-            Divider().overlay(palette.border)
-            HStack {
-                Text("保持唤醒").font(.subheadline.weight(.medium)).foregroundStyle(palette.muted)
-                Spacer()
-                if case .battery(let battery) = model.battery {
-                    Label("\(battery.percent)%", systemImage: battery.pluggedIn ? "powerplug" : "battery.75")
-                        .foregroundStyle(.secondary)
-                }
-            }
-            HStack(spacing: 8) {
-                ForEach(Kind.allCases, id: \.self) { kind in
-                    let required = model.lidOn && kind == .system
-                    let selected = required || model.prefs.protections.contains(kind)
-                    Button { model.toggle(kind) } label: {
-                        Label {
-                            Text(kind.name)
-                        } icon: {
-                            Image(systemName: kind.symbol)
-                                .foregroundStyle(selected ? palette.selectedSymbol : palette.muted)
-                        }
-                            .font(.system(size: 12, weight: .medium))
-                            .frame(maxWidth: .infinity, minHeight: 32)
-                    }
-                    .buttonStyle(PanelButton(selected: selected))
-                    .disabled(required)
-                    .accessibilityValue(required ? "合盖时保持开启" : (selected ? "开" : "关"))
-                    .help(required ? "合盖期间需要系统保持唤醒。关闭合盖选项后恢复原选择。" : kind == .disk ? "请求磁盘保持运转，包括支持此功能的外置盘。" : "至少保留一项。显示器保持唤醒时，系统也会保持唤醒。")
-                }
-            }
-            if model.session != nil || model.lidStatus.needsCleanup || model.lidBusy { lidControl }
-            if model.battery == .unknown { note("电池读数不可用，低电量保护暂时失效。") }
-            if model.crowded { note("电源管理资源紧张（\(model.count ?? 0)），已停用合盖功能。请保存工作并重启。") }
-            if let warning = model.lidWarning { note(warning) }
-            if let message = model.message {
-                HStack {
-                    Text(message).font(.callout).fixedSize(horizontal: false, vertical: true)
-                    Spacer()
-                    Button { model.message = nil } label: { Image(systemName: "xmark.circle") }.buttonStyle(.plain)
-                }
-            }
-            if model.session != nil {
-                Button { model.stop() } label: {
-                    Label("结束会话", systemImage: "stop.fill").frame(maxWidth: .infinity)
-                }.buttonStyle(SessionButton())
-            }
+    @MainActor init(_ m: Model) {
+        session = m.session
+        suspended = m.suspended
+        settings = m.prefs
+        battery = m.battery
+        lid = m.lidStatus
+        trial = m.lidTrial
+        sleepSeconds = m.lidSleepSeconds
+        busy = m.lidBusy
+        available = m.lidAllowed
+        tracking = m.trackingAvailable
+        crowded = m.crowded
+        count = m.crowded ? m.count : nil
+        mode = m.mode
+        warning = m.lidWarning
+        message = m.message
+    }
+}
+
+final class Panel: SessionView {
+    private let aurora = Aurora()
+    private let settings: () -> Void
+    private var current: PanelState?
+    private var confirming: Session?
+    private lazy var minutes: NSTextField = {
+        let field = NSTextField()
+        field.alignment = .center
+        field.setAccessibilityLabel("持续分钟数")
+        field.integerValue = model.minutes
+        field.target = self
+        field.action = #selector(editMinutes)
+        return field
+    }()
+    private lazy var picker: NSDatePicker = {
+        let view = NSDatePicker()
+        view.datePickerStyle = .textFieldAndStepper
+        view.datePickerElements = [.yearMonthDay, .hourMinute]
+        view.locale = Locale(identifier: "zh_Hans_CN")
+        view.dateValue = model.end
+        view.target = self
+        view.action = #selector(editEnd)
+        return view
+    }()
+    var resized: ((NSSize) -> Void)?
+
+    init(model: Model, settings: @escaping () -> Void) {
+        self.settings = settings
+        super.init(model, width: 352)
+        refresh()
+    }
+    required init?(coder: NSCoder) { nil }
+
+    override func refresh() {
+        if aurora.counter != model.time {
+            aurora.counter = model.time
+            aurora.setAccessibilityLabel(model.time.isEmpty ? "待机中" : "剩余时间 " + model.time)
         }
-        .padding(18).frame(width: 352).fixedSize(horizontal: false, vertical: true)
-        .background(palette.canvas)
-        .tint(palette.control)
-        .environment(\.locale, cn)
+        let state = PanelState(model)
+        guard state != current else { return }
+        current = state
+        if confirming != model.session { confirming = nil }
+        subviews.forEach { $0.removeFromSuperview() }
+        label("NeverSleep", x: 16, y: 16, width: 200, size: 15, weight: .bold)
+        put(CommandButton("", symbol: "gearshape", help: "设置", action: settings), 285, 13, 26, 26)
+            .keyEquivalent = ","
+        put(CommandButton("", symbol: "power", help: "退出") { NSApp.terminate(nil) }, 312, 13, 26, 26)
+            .keyEquivalent = "q"
+        aurora.setAccessibilityElement(true)
+        aurora.setAccessibilityRole(.staticText)
+        aurora.setAccessibilityLabel(model.session == nil ? "待机中" : model.session?.deadline == nil ? "保持唤醒，直到手动结束" : "剩余时间 " + model.time)
+        aurora.session = model.session
+        put(aurora, 18, 52, 316, 88)
+        var y: CGFloat = 155
+        if let old = model.suspended, !old.expired(at: Date()) {
+            label("上次会话意外中断", x: 16, y: y+4, width: 178)
+            put(CommandButton("忽略", style: .tile) { [model] in model.discard() }, 208, y, 58, 26)
+            put(CommandButton("继续", style: .tile) { [model] in model.start(until: old.deadline) }, 274, y, 60, 26)
+            y += 39
+        }
+        if model.session == nil { addStartControls(&y) }
+        line(18, y, 316)
+        y += 15
+        label("保持唤醒", x: 16, y: y, width: 120, size: 12, weight: .medium, color: Palette.muted)
+        if case .battery(let battery) = model.battery {
+            let icon = battery.pluggedIn ? "powerplug" : "battery.75"
+            let batteryView = NSImageView()
+            batteryView.image = NSImage(systemSymbolName: icon, accessibilityDescription: battery.pluggedIn ? "已接电" : "电池")
+            batteryView.contentTintColor = Palette.muted
+            put(batteryView, 266, y-1, 21, 18)
+            label("\(battery.percent)%", x: 288, y: y, width: 47, size: 12, color: Palette.muted).alignment = .right
+        }
+        y += 29
+        for (i, kind) in Kind.allCases.enumerated() {
+            let required = model.lidOn && kind == .system
+            let help = required ? "合盖期间需要系统保持唤醒。关闭合盖选项后恢复原选择。" :
+                kind == .disk ? "请求磁盘保持运转，包括支持此功能的外置盘。" : "至少保留一项。显示器保持唤醒时，系统也会保持唤醒。"
+            let tile = CommandButton(kind.name, symbol: kind.symbol, style: .tile, help: help) { [model] in model.toggle(kind) }
+            tile.selected = required || model.prefs.protections.contains(kind)
+            tile.isEnabled = !required
+            tile.setAccessibilityValue(required ? "合盖时保持开启" : (tile.selected ? "开" : "关"))
+            put(tile, 18 + CGFloat(i)*108, y, 100, 32)
+        }
+        y += 46
+        if model.session != nil || model.lidStatus.needsCleanup || model.lidBusy { addLid(&y) }
+        if model.battery == .unknown { addNote("电池读数不可用，低电量保护暂时失效。", &y) }
+        if model.crowded { addNote("电源管理资源紧张（\(model.count ?? 0)），合盖功能已停用。请保存工作并重启。", &y) }
+        if let warning = model.lidWarning { addNote(warning, &y) }
+        if let message = model.message {
+            put(CommandButton("", symbol: "xmark.circle", help: "关闭提示") { [model] in model.message = nil }, 310, y-2, 23, 21)
+            y += notice(message, x: 17, y: y, width: 285, color: Palette.muted) + 12
+        }
+        if model.session != nil {
+            put(CommandButton("结束会话", symbol: "stop.fill", style: .primary) { [model] in model.stop() }, 18, y, 316, 35)
+            y += 49
+        }
+        let size = NSSize(width: 352, height: y + 4)
+        setFrameSize(size)
+        resized?(size)
     }
 
-    private var lidControl: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text("合盖保持唤醒").font(.body.weight(.medium))
-                Spacer()
-                if model.lidBusy {
-                    ProgressView().controlSize(.small)
-                } else if model.lidStatus == .restoreFailed {
-                    Button("重试撤销") { model.setLid(.stop) }.controlSize(.small)
-                } else if model.lidStatus == .following {
-                    Button("主动接管") { model.confirmLid = true }.controlSize(.small)
-                } else if !model.lidOn {
-                    Text("实验性").font(.caption).foregroundStyle(palette.muted)
+    private func addStartControls(_ y: inout CGFloat) {
+        let mode = NSSegmentedControl(labels: ["快速开始", "定时", "指定时间"], trackingMode: .selectOne,
+                                      target: self, action: #selector(selectMode(_:)))
+        mode.selectedSegment = model.mode
+        mode.selectedSegmentBezelColor = NSColor(rgb: 0x6452D8)
+        mode.segmentDistribution = .fillEqually
+        mode.segmentStyle = .rounded
+        put(mode, 16, y-3, 320, 26)
+        y += 32
+        switch model.mode {
+        case 1:
+            label("持续", x: 66, y: y+5, width: 36)
+            put(minutes, 106, y+1, 80, 25)
+            label("分钟", x: 194, y: y+5, width: 46)
+            let spin = NSStepper()
+            spin.minValue = 1
+            spin.maxValue = 10080
+            spin.valueWraps = false
+            spin.integerValue = model.minutes
+            spin.target = self
+            spin.action = #selector(step(_:))
+            put(spin, 248, y, 17, 27)
+            y += 40
+        case 2:
+            label("结束于", x: 16, y: y+5, width: 58)
+            put(picker, 75, y, 259, 26)
+            y += 40
+        default:
+            let presets = model.prefs.presets
+            let cols = max(1, min(4, presets.count))
+            let width = (316 - CGFloat(cols-1)*8) / CGFloat(cols)
+            for (i, n) in presets.enumerated() {
+                let button = CommandButton(duration(n), style: .tile) { [model] in
+                    model.start(until: Date().addingTimeInterval(Double(n) * 60))
                 }
-                if model.lidStatus != .restoreFailed {
-                    Toggle("合盖保持唤醒", isOn: Binding(get: { model.lidOn }, set: { enabled in
-                        if enabled { model.confirmLid = true } else { model.setLid(.stop) }
-                    }))
-                    .labelsHidden().toggleStyle(.switch).controlSize(.small)
-                    .disabled(model.lidBusy || (!model.lidOn && !model.lidAllowed))
-                }
+                if n > 999 && !n.isMultiple(of: 60) { button.font = .systemFont(ofSize: 10) }
+                put(button, 18 + CGFloat(i % cols)*(width+8), y+CGFloat(i / cols)*36, width, 28)
             }
-            if model.lidOn && !model.lidBusy {
-                Label(model.lidStatus == .following ? "跟随系统 · 尚未接管" : "已提交合盖防休眠请求",
-                      systemImage: model.lidStatus == .following ? "eye" : "laptopcomputer")
-                    .font(.callout.weight(.medium)).foregroundStyle(palette.selectedText)
-                switch model.lidTrial {
-                case .slept:
-                    if let seconds = model.lidSleepSeconds {
-                        note("上次合盖期间系统睡眠了 \(seconds) 秒。请保持开盖，检查供电和其他防休眠工具。")
-                    } else { note("上次合盖期间检测到系统睡眠。请保持开盖并检查供电。") }
-                case .noSleepObserved(let seconds):
-                    Label("上次合盖 \(seconds) 秒，未检测到系统睡眠。", systemImage: "checkmark.circle")
-                        .font(.callout).foregroundStyle(palette.selectedSymbol)
-                case .tooShort:
-                    Text("合盖时间较短。请合盖至少 10 秒再打开。").font(.callout).foregroundStyle(palette.muted)
-                case nil:
-                    Text(model.trackingAvailable ? "合盖至少 10 秒再打开，可在这里查看是否睡眠。" : "合盖事件不可用，无法验证实际效果。")
-                        .font(.callout).foregroundStyle(palette.muted)
-                }
-            }
+            y += CGFloat((presets.count + cols - 1) / cols)*36 + 4
         }
-        .fixedSize(horizontal: false, vertical: true)
-        .alert("本次会话如何保持合盖唤醒？", isPresented: $model.confirmLid) {
-            Button("主动接管") { model.setLid(.takeOver) }
+        let quick = model.mode == 0
+        put(CommandButton(quick ? "无限期保持唤醒" : "开始保持唤醒", symbol: quick ? "infinity" : "play.fill",
+                          style: .primary) { [weak self] in self?.begin() }, 18, y, 316, 35)
+        y += 50
+    }
+
+    @objc private func selectMode(_ sender: NSSegmentedControl) {
+        window?.makeFirstResponder(nil)
+        if model.mode == 1 { editMinutes() }
+        if model.mode == 2 { editEnd() }
+        model.mode = sender.selectedSegment
+    }
+    @objc private func editEnd() { model.end = picker.dateValue }
+    @objc private func editMinutes() {
+        if let value = Int(minutes.stringValue), (1...10080).contains(value) {
+            model.minutes = value
+            subviews.compactMap { $0 as? NSStepper }.first?.integerValue = value
+        }
+    }
+    @objc private func step(_ sender: NSStepper) {
+        minutes.integerValue = sender.integerValue
+        model.minutes = sender.integerValue
+    }
+    private func begin() {
+        window?.makeFirstResponder(nil)
+        switch model.mode {
+        case 1:
+            guard let value = Int(minutes.stringValue), (1...10080).contains(value) else {
+                model.message = "请输入 1 至 10080 分钟。"
+                return
+            }
+            model.minutes = value
+            model.start(until: Date().addingTimeInterval(Double(value) * 60))
+        case 2:
+            editEnd()
+            model.start(until: model.end)
+        default: model.start(until: nil)
+        }
+    }
+
+    private func addNote(_ text: String, _ y: inout CGFloat) {
+        y += notice(text, x: 17, y: y, width: 318, color: .systemOrange) + 12
+    }
+
+    private func addLid(_ y: inout CGFloat) {
+        label("合盖保持唤醒", x: 16, y: y+3, width: 175, weight: .medium)
+        if model.lidStatus == .restoreFailed {
+            put(CommandButton("重试撤销", style: .tile) { [model] in model.setLid(.stop) }, 244, y, 90, 24)
+        } else {
+            if model.lidStatus == .following && confirming == nil {
+                put(CommandButton("主动接管", style: .tile) { [weak self] in self?.confirm() }, 212, y, 76, 23)
+            } else if model.lidBusy || !model.lidOn {
+                label(model.lidBusy ? "处理中" : "实验性", x: 210, y: y+4, width: 78, size: 12, color: Palette.muted).alignment = .right
+            }
+            let toggle = ActionSwitch("合盖保持唤醒", model.lidOn) { [weak self] enabled in
+                if enabled { self?.confirm() } else { self?.model.setLid(.stop) }
+            }
+            toggle.isEnabled = !model.lidBusy && (model.lidOn || model.lidAllowed)
+            put(toggle, 297, y+1, 37, 22)
+        }
+        y += 34
+        if confirming != nil && model.lidAllowed {
+            let warning = "主动接管会在操作暂停或屏幕变化后补发合盖请求，结束时清除共享设置。请先退出同类工具。自动跟随只在系统报告合盖会睡眠时接管。合盖前请锁屏、保持通风，切勿装包。"
+            y += notice(warning, x: 16, y: y, width: 318, color: Palette.muted) + 8
+            put(CommandButton("主动接管", style: .primary) { [weak self] in self?.choose(.takeOver) }, 18, y, 105, 30)
             if model.lidStatus != .following {
-                Button("自动跟随") { model.setLid(.automatic) }
+                put(CommandButton("自动跟随", style: .tile) { [weak self] in self?.choose(.automatic) }, 131, y, 105, 30)
             }
-            Button("取消", role: .cancel) {}
-        } message: {
-            Text("主动接管会在操作暂停或屏幕状态变化后补发合盖请求，结束时清除这一共享设置，可能影响其他工具。请先退出同类工具。\n\n自动跟随仅在系统报告合盖会睡眠时接管。合盖前请锁屏、保持通风，切勿装包。")
+            put(CommandButton("取消", style: .tile) { [weak self] in self?.confirm() }, 244, y, 90, 30)
+            y += 44
+        } else if model.lidOn && !model.lidBusy {
+            let following = model.lidStatus == .following
+            label(following ? "跟随系统 · 尚未接管" : "已提交合盖防休眠请求", x: 16, y: y, width: 316, size: 12,
+                  weight: .medium, color: Palette.selectedText)
+            y += 23
+            switch model.lidTrial {
+            case .slept:
+                let detail = model.lidSleepSeconds.map { "系统睡眠了 \($0) 秒" } ?? "检测到系统睡眠"
+                addNote("上次合盖期间\(detail)。请保持开盖并检查供电。", &y)
+            case .noSleepObserved(let seconds):
+                y += notice("上次合盖 \(seconds) 秒，未检测到系统睡眠。", x: 16, y: y, width: 318, color: Palette.selectedSymbol) + 10
+            default:
+                let hint = model.lidTrial == .tooShort ? "合盖时间较短。请合盖至少 10 秒再打开。" :
+                    model.trackingAvailable ? "合盖至少 10 秒再打开，可在这里查看是否睡眠。" : "合盖事件不可用，无法验证实际效果。"
+                y += notice(hint, x: 16, y: y, width: 318, color: Palette.muted) + 10
+            }
         }
     }
 
-    private func note(_ text: String) -> some View {
-        Label(text, systemImage: "exclamationmark.triangle").font(.callout)
-            .fixedSize(horizontal: false, vertical: true).foregroundStyle(.orange)
+    private func confirm() {
+        confirming = confirming == nil ? model.session : nil
+        current = nil
+        refresh()
     }
 
-    private var hero: some View {
-        HStack(spacing: 16) {
-            ZStack {
-                let tint = model.session == nil ? Palette.lilac : Palette.ice
-                Circle().fill(RadialGradient(colors: [tint.opacity(0.21), tint.opacity(0.035)],
-                                             center: .center, startRadius: 0, endRadius: 30))
-                Circle().stroke(LinearGradient(colors: [tint.opacity(0.7), Color(rgb: 0x756FFF).opacity(0.28)],
-                                               startPoint: .topLeading, endPoint: .bottomTrailing), lineWidth: 2)
-                if let s = model.session {
-                    let total = s.deadline?.timeIntervalSince(s.started) ?? 1
-                    let left = s.deadline?.timeIntervalSinceNow ?? 1
-                    Circle().trim(from: 0, to: max(0, min(1, left / total)))
-                        .stroke(AngularGradient(colors: [Palette.ice, Color(rgb: 0x9484FF), Palette.ice], center: .center), style: StrokeStyle(lineWidth: 3, lineCap: .round)).rotationEffect(.degrees(-90))
-                }
-                Image(systemName: model.session == nil ? "moon.stars.fill" : "sun.max.fill")
-                    .font(.system(size: 24)).foregroundStyle(tint).shadow(color: tint.opacity(0.32), radius: 7)
-            }.frame(width: 56, height: 56)
-            VStack(alignment: .leading, spacing: 4) {
-                if let session = model.session {
-                    Text(model.time).font(.system(size: 27, weight: .semibold, design: .rounded)).monospacedDigit()
-                    if let date = session.deadline {
-                        Text("结束于 " + date.formatted(.dateTime.year().month().day().hour().minute().locale(cn)))
-                    } else { Text("保持唤醒，直到手动结束") }
-                } else {
-                    Text("待机中").font(.title2.bold())
-                    Text("遵循系统休眠设置").foregroundStyle(Color(rgb: 0xCBD0F6))
-                }
-            }.font(.callout).lineLimit(1).minimumScaleFactor(0.75)
-            Spacer(minLength: 0)
-        }
-        .padding(16).foregroundStyle(.white)
-        .background(Aurora(active: model.session != nil))
-    }
-
-    private var startControls: some View {
-        VStack(spacing: 12) {
-            Picker("", selection: $model.mode) {
-                Text("快速开始").tag(0)
-                Text("定时").tag(1)
-                Text("指定时间").tag(2)
-            }.pickerStyle(.segmented).labelsHidden()
-            if model.mode == 0, !model.prefs.presets.isEmpty {
-                LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: min(4, model.prefs.presets.count))) {
-                    ForEach(model.prefs.presets, id: \.self) { n in
-                        Button { model.start(until: Date().addingTimeInterval(Double(n) * 60)) } label: {
-                            Text(duration(n)).font(.system(size: 12, weight: .medium)).lineLimit(1).minimumScaleFactor(0.7)
-                                .frame(maxWidth: .infinity, minHeight: 28)
-                        }.buttonStyle(PanelButton())
-                    }
-                }
-            } else if model.mode == 1 {
-                Stepper(value: $model.minutes, in: 1...10080) {
-                    HStack {
-                        Text("持续")
-                        TextField("", value: $model.minutes, format: .number.grouping(.never))
-                            .textFieldStyle(.roundedBorder).frame(width: 76)
-                        Text("分钟")
-                    }
-                }
-            } else if model.mode == 2 {
-                DatePicker("结束于", selection: $model.end, displayedComponents: [.date, .hourAndMinute])
-                    .datePickerStyle(.field).controlSize(.regular)
-            }
-            if model.mode == 1 && !(1...10080).contains(model.minutes) {
-                note("请输入 1 至 10080 分钟。")
-            } else {
-                Button {
-                    let date = model.mode == 1 ? Date().addingTimeInterval(Double(model.minutes) * 60) : model.end
-                    model.start(until: model.mode == 0 ? nil : date)
-                } label: {
-                    Label(model.mode == 0 ? "无限期保持唤醒" : "开始保持唤醒",
-                          systemImage: model.mode == 0 ? "infinity" : "play.fill").frame(maxWidth: .infinity)
-                }.buttonStyle(SessionButton())
-            }
-        }
+    private func choose(_ command: LidCommand) {
+        guard let confirming, confirming == model.session, model.lidAllowed else { return }
+        self.confirming = nil
+        model.setLid(command)
     }
 }

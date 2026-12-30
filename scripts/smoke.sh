@@ -30,6 +30,8 @@ grep -q 'status item: true popover: true' .build/ui.log
 grep -q 'running: (3, 0, 3)' .build/ui.log
 grep -q 'expired: true totals: (3, 3, 0)' .build/ui.log
 grep -q 'settings: true' .build/ui.log
+grep -q 'clock hidden: true' .build/ui.log
+grep -q 'hidden expired: true' .build/ui.log
 grep -q 'follow: true' .build/ui.log
 grep -q 'takeover: true' .build/ui.log
 grep -q 'renewed: true' .build/ui.log

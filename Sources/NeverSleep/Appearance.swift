@@ -1,105 +1,269 @@
-import SwiftUI
+import AppKit
+import Combine
+import WakeCore
 
-extension Color {
-    init(rgb: UInt32) {
-        self.init(.sRGB, red: Double(rgb >> 16) / 255, green: Double(rgb >> 8 & 255) / 255,
-                  blue: Double(rgb & 255) / 255)
+extension NSColor {
+    convenience init(rgb: UInt32, alpha: CGFloat = 1) {
+        self.init(srgbRed: CGFloat(rgb >> 16) / 255, green: CGFloat(rgb >> 8 & 255) / 255,
+                  blue: CGFloat(rgb & 255) / 255, alpha: alpha)
     }
 }
 
-struct Palette {
-    let scheme: ColorScheme
-
-    private func adaptive(_ light: UInt32, _ dark: UInt32) -> Color {
-        Color(rgb: scheme == .dark ? dark : light)
+enum Palette {
+    private static func adaptive(_ light: UInt32, _ dark: UInt32) -> NSColor {
+        NSColor(name: nil) { appearance in
+            NSColor(rgb: appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? dark : light)
+        }
     }
-
-    var canvas: Color { adaptive(0xF7F8FF, 0x101122) }
-    var foreground: Color { adaptive(0x181C38, 0xF0F1FF) }
-    var muted: Color { adaptive(0x555C78, 0xADB4D5) }
-    var accent: Color { adaptive(0x5741CC, 0xB4ADFF) }
-    var control: Color { adaptive(0x6355E7, 0x786AEF) }
-    var border: Color { adaptive(0xDBDFF1, 0x323552) }
-    var surface: Color { adaptive(0xFFFFFF, 0x1B1E36) }
-    var selection: Color { adaptive(0xEBE9FF, 0x2B2854) }
-    var selectedText: Color { adaptive(0x4936BB, 0xCECAFF) }
-    var selectedSymbol: Color { adaptive(0x5440C6, 0x83EAFF) }
-    static let ice = Color(rgb: 0x80F2FF)
-    static let lilac = Color(rgb: 0xCABFFF)
+    static let canvas = adaptive(0xF7F8FF, 0x101122)
+    static let foreground = adaptive(0x181C38, 0xF0F1FF)
+    static let muted = adaptive(0x555C78, 0xADB4D5)
+    static let accent = adaptive(0x5741CC, 0xB4ADFF)
+    static let border = adaptive(0xDBDFF1, 0x323552)
+    static let surface = adaptive(0xFFFFFF, 0x1B1E36)
+    static let selection = adaptive(0xEBE9FF, 0x2B2854)
+    static let selectedText = adaptive(0x4936BB, 0xCECAFF)
+    static let selectedSymbol = adaptive(0x5440C6, 0x83EAFF)
+    static let ice = NSColor(rgb: 0x80F2FF)
+    static let lilac = NSColor(rgb: 0xCABFFF)
 }
 
-// A static vector illustration. Changes of the counter do not drive any animation.
-struct Aurora: View {
-    let active: Bool
-    var body: some View {
-        ZStack {
-            LinearGradient(colors: [Color(rgb: 0x131630), Color(rgb: 0x252058), Color(rgb: 0x393189)],
-                           startPoint: .leading, endPoint: .trailing)
-            RadialGradient(colors: [Color(rgb: 0x764BFF).opacity(0.62), .clear],
-                           center: UnitPoint(x: 0.82, y: 1.15), startRadius: 0, endRadius: 102)
-            RadialGradient(colors: [Color(rgb: 0x26DFFF).opacity(active ? 0.46 : 0.28), .clear],
-                           center: UnitPoint(x: 1.04, y: 0.06), startRadius: 0, endRadius: 94)
-            Canvas { context, size in
-                let w = size.width, h = size.height
-                let violet = Color(rgb: 0xAE8BFF)
-                let ribbon = Gradient(colors: [violet.opacity(0), violet, Palette.ice])
-                for index in 0...15 {
-                    let t = CGFloat(index) / 15
-                    var path = Path()
-                    path.move(to: CGPoint(x: w * 0.51, y: h * (1.04 - t * 0.33)))
-                    path.addCurve(to: CGPoint(x: w + 2, y: h * (0.1 + t * 0.55)),
-                                  control1: CGPoint(x: w * 0.75, y: h * (0.96 + t * 0.3)),
-                                  control2: CGPoint(x: w * 0.81, y: h * (0.04 + t * 0.94)))
-                    context.opacity = 0.75 - t * 0.48
-                    context.stroke(path, with: .linearGradient(ribbon,
-                        startPoint: CGPoint(x: w * 0.56, y: h), endPoint: CGPoint(x: w, y: 0)),
-                                   lineWidth: index == 0 ? 1.15 : 0.65)
-                }
-            }
-            .mask {
-                LinearGradient(colors: [.clear, .white],
-                               startPoint: UnitPoint(x: active ? 0.79 : 0.54, y: 0.5),
-                               endPoint: UnitPoint(x: active ? 0.94 : 0.75, y: 0.5))
-            }
-            .accessibilityHidden(true)
-            .overlay(alignment: .topTrailing) {
-                Image(systemName: "sparkles").font(.system(size: 15, weight: .medium))
-                    .foregroundStyle(.white.opacity(0.88)).padding(.top, 13).padding(.trailing, 59)
-                    .accessibilityHidden(true)
+class Surface: NSView {
+    override var isFlipped: Bool { true }
+    var fill = Palette.canvas
+    var radius: CGFloat = 0
+    override func draw(_ dirtyRect: NSRect) {
+        fill.setFill()
+        NSBezierPath(roundedRect: bounds, xRadius: radius, yRadius: radius).fill()
+    }
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
+    }
+}
+
+final class CommandButton: NSButton {
+    enum Style { case flat, tile, primary }
+    var style: Style = .flat
+    var selected = false
+    private var actionBlock: () -> Void = {}
+
+    convenience init(_ title: String, symbol: String? = nil, style: Style = .flat,
+                     help: String? = nil, action: @escaping () -> Void) {
+        self.init(frame: .zero)
+        self.title = title
+        self.style = style
+        actionBlock = action
+        target = self
+        self.action = #selector(pressed)
+        isBordered = false
+        setButtonType(.momentaryChange)
+        font = .systemFont(ofSize: style == .primary ? 13 : 12, weight: style == .primary ? .semibold : .medium)
+        if let symbol {
+            image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
+                .withSymbolConfiguration(.init(pointSize: 13, weight: .medium))
+        }
+        toolTip = help
+        setAccessibilityLabel(title.isEmpty ? (help ?? "") : title)
+    }
+
+    @objc private func pressed() { actionBlock() }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let box = bounds.insetBy(dx: 0.5, dy: 0.5)
+        let shape = NSBezierPath(roundedRect: box, xRadius: 9, yRadius: 9)
+        switch style {
+        case .primary:
+            NSGradient(colors: [NSColor(rgb: 0x405BDA), NSColor(rgb: 0x6046DF), NSColor(rgb: 0x7940CC)])?
+                .draw(in: shape, angle: 0)
+        case .tile:
+            (selected ? Palette.selection : Palette.surface).setFill()
+            shape.fill()
+            (selected ? Palette.accent.withAlphaComponent(0.45) : Palette.border).setStroke()
+            shape.stroke()
+        case .flat: break
+        }
+        if isHighlighted {
+            NSColor.labelColor.withAlphaComponent(0.12).setFill()
+            shape.fill()
+        }
+        let ink: NSColor = style == .primary ? .white : selected ? Palette.selectedText : Palette.foreground
+        let attrs: [NSAttributedString.Key: Any] = [.font: font ?? NSFont.systemFont(ofSize: 12),
+                                                      .foregroundColor: isEnabled || selected ? ink : Palette.muted]
+        let text = title as NSString
+        let size = text.size(withAttributes: attrs)
+        let width: CGFloat = image == nil ? 0 : 17
+        let gap: CGFloat = image != nil && !title.isEmpty ? 6 : 0
+        let x = floor((bounds.width - size.width - width - gap) / 2)
+        if let image {
+            let tint: NSColor = style == .primary ? .white : selected ? Palette.selectedSymbol : Palette.muted
+            drawSymbol(image, tint: tint, in: NSRect(x: x, y: bounds.midY - 8.5, width: 17, height: 17))
+        }
+        text.draw(at: NSPoint(x: x + width + gap, y: floor((bounds.height - size.height) / 2)), withAttributes: attrs)
+    }
+}
+
+@MainActor
+private func drawSymbol(_ image: NSImage, tint: NSColor, in rect: NSRect) {
+    guard let context = NSGraphicsContext.current?.cgContext else { return }
+    let scale = min(rect.width / max(1, image.size.width), rect.height / max(1, image.size.height))
+    let size = NSSize(width: image.size.width * scale, height: image.size.height * scale)
+    let area = NSRect(x: rect.midX - size.width / 2, y: rect.midY - size.height / 2, width: size.width, height: size.height)
+    context.saveGState()
+    context.beginTransparencyLayer(auxiliaryInfo: nil)
+    image.draw(in: area, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+    tint.setFill()
+    area.fill(using: .sourceIn)
+    context.endTransparencyLayer()
+    context.restoreGState()
+}
+
+/// Only visible views observe the session. Merge synchronous mutations into one layout pass.
+class SessionView: Surface {
+    let model: Model
+    private var observation: AnyCancellable?
+    private var pending = false
+
+    init(_ model: Model, width: CGFloat) {
+        self.model = model
+        super.init(frame: NSRect(x: 0, y: 0, width: width, height: 1))
+        observation = model.objectWillChange.sink { [weak self] in
+            guard let self, !self.pending else { return }
+            self.pending = true
+            DispatchQueue.main.async { [weak self] in
+                self?.pending = false
+                self?.refresh()
             }
         }
-        .clipShape(RoundedRectangle(cornerRadius: 15))
-        .overlay(RoundedRectangle(cornerRadius: 15).strokeBorder(.white.opacity(0.13), lineWidth: 1))
+    }
+    required init?(coder: NSCoder) { nil }
+    func refresh() {}
+}
+
+extension Surface {
+    @discardableResult
+    func put<T: NSView>(_ view: T, _ x: CGFloat, _ y: CGFloat, _ w: CGFloat, _ h: CGFloat) -> T {
+        view.frame = NSRect(x: x, y: y, width: w, height: h)
+        addSubview(view)
+        return view
+    }
+
+    @discardableResult
+    func label(_ text: String, x: CGFloat, y: CGFloat, width: CGFloat, size: CGFloat = 13,
+               weight: NSFont.Weight = .regular, color: NSColor = Palette.foreground) -> NSTextField {
+        let field = NSTextField(labelWithString: text)
+        field.font = .systemFont(ofSize: size, weight: weight)
+        field.textColor = color
+        field.lineBreakMode = .byTruncatingTail
+        return put(field, x, y, width, ceil(size * 1.55))
+    }
+
+    func notice(_ text: String, x: CGFloat, y: CGFloat, width: CGFloat, color: NSColor) -> CGFloat {
+        let field = NSTextField(wrappingLabelWithString: text)
+        field.font = .systemFont(ofSize: 12)
+        field.textColor = color
+        field.preferredMaxLayoutWidth = width
+        let h = max(18, ceil(field.cell?.cellSize(forBounds: NSRect(x: 0, y: 0, width: width, height: 500)).height ?? 20))
+        put(field, x, y, width, h)
+        return h
+    }
+
+    func line(_ x: CGFloat, _ y: CGFloat, _ w: CGFloat) {
+        let box = NSBox()
+        box.boxType = .separator
+        put(box, x, y, w, 1)
     }
 }
 
-struct SessionButton: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .font(.system(size: 13, weight: .semibold))
-            .frame(minHeight: 35)
-            .foregroundStyle(.white)
-            .background(LinearGradient(colors: [Color(rgb: 0x405BDA), Color(rgb: 0x6046DF), Color(rgb: 0x7940CC)],
-                                        startPoint: .leading, endPoint: .trailing),
-                        in: RoundedRectangle(cornerRadius: 10))
-            .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(.white.opacity(0.20), lineWidth: 1))
-            .opacity(configuration.isPressed ? 0.78 : 1)
-            .contentShape(Rectangle())
+final class ActionSwitch: NSSwitch {
+    private var handler: (Bool) -> Void = { _ in }
+    convenience init(_ name: String, _ value: Bool, _ handler: @escaping (Bool) -> Void) {
+        self.init(frame: .zero)
+        self.handler = handler
+        controlSize = .small
+        state = value ? .on : .off
+        target = self
+        action = #selector(change)
+        setAccessibilityLabel(name)
     }
+    @objc private func change() { handler(state == .on) }
 }
 
-struct PanelButton: ButtonStyle {
-    @Environment(\.colorScheme) private var scheme
-    var selected = false
+final class Aurora: Surface {
+    var session: Session? { didSet { needsDisplay = true } }
+    var counter = "" { didSet { needsDisplay = true } }
+    private var dateText = ""
+    private var dateValue: Date?
 
-    func makeBody(configuration: Configuration) -> some View {
-        let palette = Palette(scheme: scheme)
-        let shape = RoundedRectangle(cornerRadius: 8)
-        configuration.label
-            .foregroundStyle(selected ? palette.selectedText : palette.foreground)
-            .background(selected ? palette.selection : palette.surface, in: shape)
-            .overlay(shape.strokeBorder(selected ? palette.accent.opacity(0.45) : palette.border, lineWidth: 1))
-            .opacity(configuration.isPressed ? 0.66 : 1)
-            .contentShape(Rectangle())
+    override func draw(_ dirtyRect: NSRect) {
+        let rect = bounds, w = rect.width, h = rect.height
+        let shape = NSBezierPath(roundedRect: rect, xRadius: 15, yRadius: 15)
+        let active = session != nil
+        let tint = active ? Palette.ice : Palette.lilac
+        NSGraphicsContext.saveGraphicsState()
+        defer { NSGraphicsContext.restoreGraphicsState() }
+        shape.addClip()
+        NSGradient(colors: [NSColor(rgb: 0x131630), NSColor(rgb: 0x252058), NSColor(rgb: 0x393189)])?
+            .draw(in: rect, angle: 0)
+        func halo(_ color: NSColor, x: CGFloat, y: CGFloat, r: CGFloat) {
+            NSGradient(starting: color, ending: color.withAlphaComponent(0))?
+                .draw(fromCenter: .init(x: x, y: y), radius: 0, toCenter: .init(x: x, y: y), radius: r, options: [])
+        }
+        halo(NSColor(rgb: 0x764BFF, alpha: 0.62), x: 0.82*w, y: 1.15*h, r: 102)
+        halo(NSColor(rgb: 0x26DFFF, alpha: active ? 0.46 : 0.28), x: 1.04*w, y: 0.06*h, r: 94)
+        if let context = NSGraphicsContext.current?.cgContext {
+            for i in 0...15 {
+                let t = CGFloat(i) / 15
+                context.saveGState()
+                context.move(to: CGPoint(x: w*0.51, y: h*(1.04 - t*0.33)))
+                context.addCurve(to: CGPoint(x: w + 2, y: h*(0.1 + t*0.55)),
+                                 control1: CGPoint(x: w*0.75, y: h*(0.96 + t*0.3)),
+                                 control2: CGPoint(x: w*0.81, y: h*(0.04 + t*0.94)))
+                context.setLineWidth(i == 0 ? 1.15 : 0.65)
+                context.replacePathWithStrokedPath()
+                context.clip()
+                let violet = NSColor(rgb: 0xAE8BFF)
+                context.setAlpha(0.75 - t*0.48)
+                NSGradient(colors: [violet.withAlphaComponent(0), violet, Palette.ice])?
+                    .draw(from: CGPoint(x: w*(active ? 0.78 : 0.56), y: 0),
+                          to: CGPoint(x: w, y: 0), options: [])
+                context.restoreGState()
+            }
+        }
+        if let star = NSImage(systemSymbolName: "sparkles", accessibilityDescription: nil) {
+            drawSymbol(star, tint: .white, in: NSRect(x: w-75, y: 13, width: 16, height: 16))
+        }
+        halo(tint.withAlphaComponent(0.22), x: 44, y: 44, r: 30)
+        let ring = NSBezierPath(ovalIn: NSRect(x: 16, y: 16, width: 56, height: 56))
+        ring.lineWidth = 2
+        tint.withAlphaComponent(0.42).setStroke()
+        ring.stroke()
+        if let session {
+            let total = session.deadline?.timeIntervalSince(session.started) ?? 1
+            let left = session.deadline?.timeIntervalSinceNow ?? 1
+            let arc = NSBezierPath()
+            arc.appendArc(withCenter: .init(x: 44, y: 44), radius: 28, startAngle: -90,
+                          endAngle: -90 + 360 * max(0, min(1, left / max(0.001, total))))
+            arc.lineWidth = 3
+            arc.lineCapStyle = .round
+            tint.setStroke()
+            arc.stroke()
+        }
+        if let symbol = NSImage(systemSymbolName: active ? "sun.max.fill" : "moon.stars.fill",
+                                accessibilityDescription: nil) {
+            drawSymbol(symbol, tint: tint, in: NSRect(x: 30, y: 30, width: 28, height: 28))
+        }
+        let title = active ? counter : "待机中"
+        let font = active ? NSFont.monospacedDigitSystemFont(ofSize: 27, weight: .semibold)
+                          : NSFont.systemFont(ofSize: 18, weight: .bold)
+        (title as NSString).draw(at: .init(x: 88, y: active ? 17 : 20),
+                                 withAttributes: [.font: font, .foregroundColor: NSColor.white])
+        if let date = session?.deadline, date != dateValue {
+            dateValue = date
+            dateText = "结束于 " + date.formatted(.dateTime.year().month().day().hour().minute().locale(Locale(identifier: "zh_Hans_CN")))
+        }
+        let subtitle = active ? (session?.deadline == nil ? "保持唤醒，直到手动结束" : dateText) : "遵循系统休眠设置"
+        (subtitle as NSString).draw(at: .init(x: 88, y: active ? 53 : 49),
+                                    withAttributes: [.font: NSFont.systemFont(ofSize: 12), .foregroundColor: NSColor(rgb: 0xDBDFFD)])
     }
 }

@@ -18,6 +18,10 @@ public struct Preferences: Codable, Equatable, Sendable {
 
     public init() {}
 
+    public func needsClock(panelVisible: Bool) -> Bool {
+        panelVisible || showMenuTime || (showDock && showDockTime)
+    }
+
     public mutating func normalize() {
         if protections.isEmpty { protections = [.system] }
         threshold = min(95, max(5, threshold))

@@ -12,7 +12,9 @@ final class LidMonitor: NSObject {
     private var root: io_service_t = 0
     private var trial = LidTrial()
     private var gate = LidRefresh()
-    private var inputTimer: Timer?
+    private var renewalEnabled = false
+    private var activity: Task<Void, Never>?
+    private var pendingEvent: Task<Void, Never>?
     private var sampleTimer: Timer?
     private var closed = false
     private var since: TimeInterval = 0
@@ -65,36 +67,77 @@ final class LidMonitor: NSObject {
     }
 
     func enableRenewal() {
-        guard observing, inputTimer == nil else { return }
+        guard observing, !renewalEnabled else { return }
+        renewalEnabled = true
         gate = LidRefresh()
-        gate.changed(at: ProcessInfo.processInfo.systemUptime)
-        inputTimer = timer(every: 0.25, tolerance: 0.04, selector: #selector(checkActivity))
+        resumeActivity()
     }
 
-    // Read idle duration only, never the event contents. Continuous input or
-    // continuous idleness does not repeatedly change the shared lid state.
-    @objc private func checkActivity() {
-        guard observing, !closed else { return }
-        let idle = CGEventType(rawValue: UInt32.max).map {
+    private func resumeActivity() {
+        guard renewalEnabled, !closed, activity == nil else { return }
+        scheduleChange()
+        // Keep idle samples off the UI run loop. A newly active user is sampled
+        // again at the original cadence before the last-input deadline.
+        activity = Task.detached(priority: .utility) { [weak self] in
+            var delay = LidRefresh.fastSample
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(delay), tolerance: .milliseconds(25)) }
+                catch { return }
+                let idle = Self.idleTime()
+                delay = LidRefresh.samplingDelay(idle: idle)
+                if let idle, idle < 2, !Task.isCancelled {
+                    await self?.checkActivity(idle: idle)
+                }
+            }
+        }
+    }
+
+    private nonisolated static func idleTime() -> TimeInterval? {
+        CGEventType(rawValue: UInt32.max).map {
             CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: $0)
         }
+    }
+
+    private func scheduleChange() {
+        guard renewalEnabled, observing, !closed else { return }
+        gate.changed(at: ProcessInfo.processInfo.systemUptime)
+        pendingEvent?.cancel()
+        pendingEvent = Task { [weak self] in
+            // The first check may still be inside the 500 ms rate limit.
+            // A second check only sends if a pending change remains.
+            do { try await Task.sleep(for: .milliseconds(375)) } catch { return }
+            self?.checkActivity(idle: Self.idleTime())
+            do { try await Task.sleep(for: .milliseconds(160)) } catch { return }
+            self?.checkActivity(idle: Self.idleTime())
+        }
+    }
+
+    private func checkActivity(idle: TimeInterval?) {
+        guard observing, renewalEnabled, !closed else { return }
         if gate.due(at: ProcessInfo.processInfo.systemUptime, idle: idle) { onRenew?() }
+    }
+
+    private func pauseActivity() {
+        activity?.cancel()
+        activity = nil
+        pendingEvent?.cancel()
+        pendingEvent = nil
     }
 
     @objc private func systemChanged(_ note: Notification) {
         guard observing else { return }
-        gate.changed(at: ProcessInfo.processInfo.systemUptime)
         sample()
         checkLastSleep()
+        scheduleChange()
     }
 
     private func observed(closed: Bool) {
         guard observing, self.closed != closed else { return }
         self.closed = closed
+        if closed { pauseActivity() } else { resumeActivity() }
         if let result = trial.update(closed: closed, at: .now()) {
             onResult?(result)
             checkLastSleep()
-            gate.changed(at: ProcessInfo.processInfo.systemUptime)
         }
     }
 
@@ -134,8 +177,8 @@ final class LidMonitor: NSObject {
         NotificationCenter.default.removeObserver(self)
         sampleTimer?.invalidate()
         sampleTimer = nil
-        inputTimer?.invalidate()
-        inputTimer = nil
+        renewalEnabled = false
+        pauseActivity()
         if notifier != 0 { IOObjectRelease(notifier); notifier = 0 }
         if let port { IONotificationPortDestroy(port) }
         port = nil
