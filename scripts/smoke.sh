@@ -31,6 +31,7 @@ grep -q 'status item: true popover: true' .build/ui.log
 grep -q 'running: (3, 0, 3)' .build/ui.log
 grep -q 'expired: true totals: (3, 3, 0)' .build/ui.log
 grep -q 'settings: true' .build/ui.log
+grep -q 'settings exited: true' .build/ui.log
 grep -q 'clock hidden: true' .build/ui.log
 grep -q 'hidden expired: true' .build/ui.log
 grep -q 'notification isolated: true' .build/ui.log
@@ -45,6 +46,10 @@ grep -q 'renewed: true' .build/ui.log
 grep -q 'lid stopped: true' .build/ui.log
 grep -q 'switch loop: true' .build/ui.log
 grep -q 'battery transitions: true' .build/ui.log
+grep -q 'history retained: true' .build/ui.log
+for state in 'open battery' 'closed battery' 'open AC' 'closed AC'; do
+    grep -q "phase: $state receipts:" .build/ui.log
+done
 for state in switch-following switch-takeover; do
     grep -q "panel bounds: $state .*fits: true" .build/ui.log
 done

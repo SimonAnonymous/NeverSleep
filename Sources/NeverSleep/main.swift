@@ -116,6 +116,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     #if DEBUG
     private func profileUI() {
         Task {
+            while model.checking { try? await Task.sleep(for: .milliseconds(25)) }
             if !model.prefs.protections.contains(.disk) { model.toggle(.disk) }
             model.start(until: nil)
             model.setLid(.takeOver)
@@ -210,24 +211,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         model.setLid(.takeOver)
         try? await Task.sleep(for: .milliseconds(350))
         guard model.lidOn, model.battery != nil else { return false }
-        model.simulateLid(closed: true, onBattery: true)
-        try? await Task.sleep(for: .milliseconds(2400))
-        let count = model.batteryRenewalCount
-        guard count >= 2 else { return false }
-        model.simulateLid(closed: true, onBattery: false)
-        try? await Task.sleep(for: .milliseconds(1300))
-        guard model.batteryRenewalCount == count else { return false }
-        model.simulateLid(closed: true, onBattery: true)
-        try? await Task.sleep(for: .milliseconds(400))
-        let resumed = model.batteryRenewalCount
-        guard resumed > count else { return false }
-        model.simulateLid(closed: false, onBattery: true)
-        try? await Task.sleep(for: .milliseconds(1250))
-        guard model.batteryRenewalCount == resumed else { return false }
-        model.simulateLid(closed: true, onBattery: true)
+        // Four phases must all renew. Only the closed-on-battery phase
+        // contributes to the battery subcounter. Repeated state reports must
+        // not create extra timers.
+        for (closed, battery) in [(false, true), (true, true), (true, false), (false, false)] {
+            model.simulateLid(closed: closed, onBattery: battery)
+            try? await Task.sleep(for: .milliseconds(250))
+            let before = model.renewalCount
+            let subset = model.batteryRenewalCount
+            try? await Task.sleep(for: .milliseconds(2250))
+            let delta = model.renewalCount - before
+            let tracked = model.batteryRenewalCount - subset
+            print("phase:", closed ? "closed" : "open", battery ? "battery" : "AC", "receipts:", delta, "subset:", tracked)
+            guard delta >= 2, tracked == (closed && battery ? delta : 0) else { return false }
+        }
+        guard model.history.lastSuccess != nil else { return false }
         model.setLid(.automatic)
-        try? await Task.sleep(for: .milliseconds(1350))
-        return model.lidMode == .automatic && model.batteryRenewalCount == resumed
+        try? await Task.sleep(for: .milliseconds(350))
+        let stopped = model.renewalCount
+        try? await Task.sleep(for: .milliseconds(1300))
+        return model.lidMode == .automatic && model.renewalCount == stopped
     }
 
     private func checkUI() {
@@ -274,11 +277,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             print("switch loop:", switched)
             let battery = await exerciseBattery()
             print("battery transitions:", battery)
+            try? await Task.sleep(for: .milliseconds(200))
+            print("history retained:", model.history.ended != nil && model.history.events.contains { $0.text.contains("合盖前最后成功") })
             openSettings()
             for _ in 0..<50 where !settings.visible {
                 try? await Task.sleep(for: .milliseconds(100))
             }
             print("settings:", settings.visible)
+            let settingsProcess = settings.previewProcess
             settings.close()
             model.chooseReminder(.menu)
             model.prefs.showMenuTime = false
@@ -287,6 +293,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             print("menu start:", item.button?.title.contains("已开始") == true)
             print("clock hidden:", !model.countdownRunning && model.session != nil)
             try? await Task.sleep(for: .seconds(2))
+            print("settings exited:", settingsProcess?.isRunning == false)
             print("menu end:", item.button?.title.contains("已到结束时间") == true)
             print("hidden expired:", model.session == nil && model.totals.2 == 0)
             NSApp.terminate(nil)

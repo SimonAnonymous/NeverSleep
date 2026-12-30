@@ -110,7 +110,7 @@ final class Notices: NSObject, UNUserNotificationCenterDelegate {
     }
 }
 
-/// Async, ordered one-byte protocol. Only the helper can open the root domain.
+/// Async, ordered command and receipt protocol. Only the helper can open the root domain.
 @MainActor
 final class LidClient {
     private var child: Process?
@@ -119,7 +119,7 @@ final class LidClient {
     private var replies = LidReplies()
     var waiting: Bool { replies.waiting }
     private var timeout: Task<Void, Never>?
-    var onReply: ((LidCommand?, LidStatus) -> Void)?
+    var onReply: ((LidCommand?, LidReceipt) -> Void)?
 
     private func launch() throws {
         guard !initiated, let executable = Bundle.main.executableURL else { throw CocoaError(.executableNotLoadable) }
@@ -139,16 +139,24 @@ final class LidClient {
         input = commands.fileHandleForWriting
         let reader = results.fileHandleForReading
         Task.detached { [weak self] in
-            while let byte = try? reader.read(upToCount: 1)?.first {
-                await self?.receive(byte)
+            var bytes: [UInt8] = []
+            while let data = try? reader.read(upToCount: LidReceipt.length - bytes.count), !data.isEmpty {
+                bytes.append(contentsOf: data)
+                guard bytes.count == LidReceipt.length else { continue }
+                guard let reply = LidReceipt(bytes: bytes) else { break }
+                await self?.receive(reply)
+                bytes.removeAll(keepingCapacity: true)
             }
-            await self?.receive(LidStatus.disconnected.rawValue)
+            await self?.receive(LidReceipt(.disconnected))
         }
     }
 
     func send(_ command: LidCommand) {
         do {
-            if child == nil { try launch() }
+            if child == nil {
+                guard command != .renew else { throw CocoaError(.executableNotLoadable) }
+                try launch()
+            }
             guard let input else { throw CocoaError(.fileWriteUnknown) }
             try input.write(contentsOf: Data([command.rawValue]))
             replies.sent(command)
@@ -156,24 +164,24 @@ final class LidClient {
             timeout = Task { [weak self] in
                 do { try await Task.sleep(for: .seconds(4)) } catch { return }
                 self?.finish()
-                self?.onReply?(nil, .disconnected)
+                self?.onReply?(nil, LidReceipt(.disconnected))
             }
         } catch {
             finish()
-            onReply?(nil, .disconnected)
+            onReply?(nil, LidReceipt(.disconnected))
         }
     }
 
-    private func receive(_ reply: UInt8) {
+    private func receive(_ reply: LidReceipt) {
         guard input != nil else { return }
-        if reply == LidStatus.disconnected.rawValue {
+        if reply.status == .disconnected {
             finish()
-            onReply?(nil, .disconnected)
+            onReply?(nil, LidReceipt(.disconnected))
             return
         }
         guard let command = replies.acknowledged() else { return }
         timeout?.cancel()
-        onReply?(command, LidStatus(rawValue: reply) ?? .disconnected)
+        onReply?(command, reply)
     }
 
     func finish() {

@@ -2,7 +2,7 @@ import Foundation
 
 /// powerd can replace a previously accepted lid request when a short-lived
 /// assertion ends. Coalesce a burst of input or display changes into one
-/// trailing update. Idle sampling alone must never trigger repeat writes.
+/// trailing update. This is independent of the active lease's periodic renewal.
 public struct LidRefresh {
     public static let fastSample: TimeInterval = 0.25
     public static func samplingDelay(idle: TimeInterval?) -> TimeInterval {
@@ -55,21 +55,42 @@ public struct SleepEvidence: Equatable, Sendable {
     }
 }
 
-/// The idle-input sampler is paused when the lid closes. On battery power,
-/// an explicit takeover still needs maintenance through the existing port.
-/// Events never open a client or change a preference on their own.
-public struct BatteryLidPolicy: Equatable, Sendable {
+/// Only explicit takeover may renew periodically. Power and lid position
+/// describe the sample, never the lifetime of the lease.
+public struct LidMaintenance: Equatable, Sendable {
     public static let interval: TimeInterval = 1
     public var closed = false
     public var takeover = false
     public var onBattery = false
-
     public init() {}
 
-    public var maintain: Bool { closed && takeover && onBattery }
+    public var maintain: Bool { takeover }
+    public var batteryClosed: Bool { onBattery && closed }
 
     public static func usesBattery(_ source: PowerSource?) -> Bool {
         guard case .battery(let value) = source else { return false }
         return !value.pluggedIn
+    }
+}
+
+/// A fresh event can advance the next periodic request. Never issue catch-up
+/// bursts after the run loop was suspended or while a command is outstanding.
+public struct RenewalSchedule: Sendable {
+    public enum Cause: String, Codable, Sendable {
+        case periodic = "定期补发", activity = "操作暂停", power = "供电切换"
+        case lid = "开合盖", policy = "策略变化", environment = "显示或唤醒"
+    }
+    private var last: TimeInterval?
+    private var lastPolicy: TimeInterval?
+    public init() {}
+    public mutating func accept(_ cause: Cause, at time: TimeInterval) -> Bool {
+        // A new "sleep when closed" observation can invalidate even a very
+        // recent request. Allow one immediate retry, bounded against feedback.
+        if cause == .policy {
+            if let lastPolicy, time - lastPolicy < LidMaintenance.interval { return false }
+            lastPolicy = time
+        } else if let last, time - last < 0.20 { return false }
+        last = time
+        return true
     }
 }

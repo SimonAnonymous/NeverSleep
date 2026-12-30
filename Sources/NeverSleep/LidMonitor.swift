@@ -12,9 +12,17 @@ final class LidMonitor: NSObject {
     private var root: io_service_t = 0
     private var trial = LidTrial()
     private var gate = LidRefresh()
-    private var policy = BatteryLidPolicy()
+    private var schedule = RenewalSchedule()
+    private var lastPolicy: Bool?
+    private(set) var source: PowerSource?
+    var isClosed: Bool? { observing ? closed : nil }
+    var onLid: ((Bool) -> Void)?
+    var onWillSleep: (() -> Void)?
+    var onWake: (() -> Void)?
+    var onKernelRecord: ((SleepEvidence) -> Void)?
+    private var policy = LidMaintenance()
     private var renewalEnabled: Bool { policy.takeover }
-    private var batteryTimer: Timer?
+    private var maintenanceTimer: Timer?
     private var activity: Task<Void, Never>?
     private var pendingEvent: Task<Void, Never>?
     private var sampleTimer: Timer?
@@ -24,7 +32,7 @@ final class LidMonitor: NSObject {
     var onPolicyChange: ((Bool) -> Void)?
     var onResult: ((LidTrial.Result) -> Void)?
     var onSleepEvidence: ((Int) -> Void)?
-    var onRenew: ((_ batteryMaintenance: Bool) -> Void)?
+    var onRenew: ((RenewalSchedule.Cause, Bool) -> Bool)?
     var observing: Bool { root != 0 }
 
     func start() -> Bool {
@@ -42,7 +50,7 @@ final class LidMonitor: NSObject {
                 let watcher = Unmanaged<LidMonitor>.fromOpaque(context).takeUnretainedValue()
                 MainActor.assumeIsolated {
                     watcher.observed(closed: flags & UInt(kClamshellStateBit) != 0)
-                    watcher.onPolicyChange?(flags & UInt(kClamshellSleepBit) != 0)
+                    watcher.policyObserved(flags & UInt(kClamshellSleepBit) != 0)
                 }
             }, Unmanaged.passUnretained(self).toOpaque(), &notifier)
             if status != kIOReturnSuccess { NSLog("Lid notifications unavailable, using snapshots") }
@@ -72,45 +80,53 @@ final class LidMonitor: NSObject {
         guard observing, !renewalEnabled else { return }
         policy.takeover = true
         gate = LidRefresh()
+        schedule = RenewalSchedule()
         resumeActivity()
-        updateMaintenance()
+        let interval = LidMaintenance.interval
+        let task = Timer(fireAt: Date().addingTimeInterval(interval), interval: interval, target: self,
+                         selector: #selector(maintain), userInfo: nil, repeats: true)
+        task.tolerance = 0.05
+        maintenanceTimer = task
+        RunLoop.main.add(task, forMode: .common)
     }
 
     func disableRenewal() {
         policy.takeover = false
-        updateMaintenance()
+        maintenanceTimer?.invalidate()
+        maintenanceTimer = nil
         pauseActivity()
         gate = LidRefresh()
     }
 
     func powerChanged(_ source: PowerSource?) {
-        let onBattery = BatteryLidPolicy.usesBattery(source)
+        self.source = source
+        let onBattery = LidMaintenance.usesBattery(source)
         guard onBattery != policy.onBattery else { return }
         policy.onBattery = onBattery
-        updateMaintenance()
+        request(.power)
         scheduleChange()
     }
 
-    private func updateMaintenance() {
-        guard observing, policy.maintain else {
-            batteryTimer?.invalidate()
-            batteryTimer = nil
-            return
-        }
-        guard batteryTimer == nil else { return }
-        // The first fire is immediate. Only a byte is sent to the helper,
-        // which reuses its open port and yields to stop or EOF.
-        let interval = BatteryLidPolicy.interval
-        let task = Timer(fireAt: Date(), interval: interval, target: self,
-                         selector: #selector(maintainOnBattery), userInfo: nil, repeats: true)
-        task.tolerance = 0.10
-        batteryTimer = task
-        RunLoop.main.add(task, forMode: .common)
+    // Never interpret a registry snapshot as proof that another process wrote it.
+    private func policyObserved(_ sleep: Bool) {
+        guard observing, lastPolicy != sleep else { return }
+        lastPolicy = sleep
+        onPolicyChange?(sleep)
+        if sleep { request(.policy) }
     }
 
-    @objc private func maintainOnBattery() {
-        guard observing, policy.maintain else { return }
-        onRenew?(true)
+    @objc private func maintain() { request(.periodic) }
+
+    private func request(_ cause: RenewalSchedule.Cause) {
+        guard observing, policy.maintain, let timer = maintenanceTimer, timer.isValid else { return }
+        var next = schedule
+        guard next.accept(cause, at: ProcessInfo.processInfo.systemUptime),
+              onRenew?(cause, policy.batteryClosed) == true else { return }
+        schedule = next
+        // Keep a single fallback deadline, even across power-source and lid changes.
+        if cause != .periodic && timer.isValid {
+            timer.fireDate = Date().addingTimeInterval(LidMaintenance.interval)
+        }
     }
 
     #if DEBUG
@@ -169,7 +185,7 @@ final class LidMonitor: NSObject {
 
     private func checkActivity(idle: TimeInterval?) {
         guard observing, renewalEnabled, !closed else { return }
-        if gate.due(at: ProcessInfo.processInfo.systemUptime, idle: idle) { onRenew?(false) }
+        if gate.due(at: ProcessInfo.processInfo.systemUptime, idle: idle) { request(.activity) }
     }
 
     private func pauseActivity() {
@@ -182,15 +198,18 @@ final class LidMonitor: NSObject {
     @objc private func systemChanged(_ note: Notification) {
         guard observing else { return }
         sample()
+        if note.name == NSWorkspace.didWakeNotification { onWake?() }
         checkLastSleep()
+        if closed { request(.environment) }
         scheduleChange()
     }
 
     private func observed(closed: Bool) {
         guard observing, self.closed != closed else { return }
         policy.closed = closed
+        onLid?(closed)
         if closed { pauseActivity() } else { resumeActivity() }
-        updateMaintenance()
+        request(.lid)
         if let result = trial.update(closed: closed, at: .now()) {
             onResult?(result)
             checkLastSleep()
@@ -207,6 +226,7 @@ final class LidMonitor: NSObject {
         if simulatedClosed != nil { return }
         #endif
         if let state = value("AppleClamshellState") as? Bool, state != closed { observed(closed: state) }
+        if let policy = value("AppleClamshellCausesSleep") as? Bool { policyObserved(policy) }
     }
 
     private func time(_ key: String) -> TimeInterval? {
@@ -223,11 +243,13 @@ final class LidMonitor: NSObject {
         let record = SleepEvidence(sleep: sleep, wake: wake, reason: reason)
         guard let seconds = record.lidSleep(since: since) else { return }
         checkedSleep = sleep
+        onKernelRecord?(record)
         onSleepEvidence?(seconds)
     }
 
     @objc private func willSleep(_ notification: Notification) {
         sample()
+        onWillSleep?()
         trial.sleep()
     }
 
@@ -242,7 +264,9 @@ final class LidMonitor: NSObject {
         port = nil
         if root != 0 { IOObjectRelease(root); root = 0 }
         trial = LidTrial()
-        policy = BatteryLidPolicy()
+        policy = LidMaintenance()
+        source = nil
+        lastPolicy = nil
         #if DEBUG
         simulatedClosed = nil
         #endif

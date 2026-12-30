@@ -133,7 +133,7 @@ final class SettingsView: Surface {
         add.isEnabled = model.prefs.presets.count < 8
         put(add, 361, y+9, 71, 25)
         y += 45
-        y = group("诊断", y+15, 135)
+        y = group("诊断", y+15, 158)
         label("RootDomainUserClient", x: 30, y: y+9, width: 270)
         let count = model.checking ? "…" : (model.count.map(String.init) ?? "读取失败")
         label(count, x: 296, y: y+9, width: 100, color: Palette.muted).alignment = .right
@@ -144,9 +144,13 @@ final class SettingsView: Surface {
               width: 142, color: Palette.muted).alignment = .right
         label("合盖补发 · 总计 / 电池合盖期间", x: 30, y: y+69, width: 258)
         put(renewals, 290, y+69, 142, 20)
-        _ = notice("合盖模式仅在当前会话中手动开启。整机连接数达到 900 或无法读取计数时不允许开启。",
-                   x: 30, y: y+94, width: 404, color: Palette.muted)
-        y += 144
+        put(CommandButton("查看合盖记录", style: .tile) { [weak self] in
+            guard let self, let window = self.window, window.attachedSheet == nil else { return }
+            HistoryView { [weak self] in self?.model.history ?? LidHistory() }.present(in: window)
+        }, 30, y+100, 126, 30)
+        _ = notice("整机连接数达到 900 或无法读取计数时，不允许开启合盖模式。",
+                   x: 170, y: y+99, width: 260, color: Palette.muted)
+        y += 167
         if let message = model.message {
             y += notice(message, x: 22, y: y, width: 420, color: .systemOrange)
         }

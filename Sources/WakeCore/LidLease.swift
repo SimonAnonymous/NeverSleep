@@ -24,7 +24,7 @@ public protocol LidDevice {
     func renew() throws
 }
 
-/// The helper protocol uses one byte per command and acknowledgement.
+/// Each command byte is acknowledged with one LidReceipt.
 public enum LidCommand: UInt8, Sendable {
     case stop = 0, automatic = 1, takeOver = 2, renew = 3
 }

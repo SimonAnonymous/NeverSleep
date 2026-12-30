@@ -141,7 +141,7 @@ final class Panel: SessionView {
         }
         y += 46
         if model.session != nil || model.lidStatus.needsCleanup || model.lidBusy { addLid(&y) }
-        if model.battery == .unknown { addNote("电池读数不可用，低电量保护和电池合盖补发暂不可用。", &y) }
+        if model.battery == .unknown { addNote("电池读数不可用，低电量保护和供电分类暂不可用。", &y) }
         if model.crowded { addNote("电源管理资源紧张（\(model.count ?? 0)），合盖功能已停用。请保存工作并重启。", &y) }
         if let warning = model.lidWarning { addNote(warning, &y) }
         if let message = model.message {
@@ -270,7 +270,7 @@ final class Panel: SessionView {
             cancel.keyEquivalent = "\u{1b}"
             put(cancel, 244, y, 90, 30)
             y += 39
-            let warning = "主动接管支持电池供电，合盖后持续补发，结束时清除共享请求。请先退出同类工具。自动跟随仅按系统状态接管。合盖前请锁屏、保持通风，切勿装包。"
+            let warning = "主动接管在开盖、合盖时均持续补发，结束时清除共享请求。请先退出同类工具。自动跟随仅按系统状态接管。合盖前请锁屏、保持通风，切勿装包。"
             y += notice(warning, x: 16, y: y, width: 318, color: Palette.muted) + 12
             return
         }
@@ -297,13 +297,14 @@ final class Panel: SessionView {
         }
         if model.lidOn && !model.lidBusy {
             let mode = model.lidMode == .takeOver ? "主动接管" : "自动跟随"
-            let result = model.lidStatus == .following ? "沿用系统设置" : "已提交合盖防休眠请求"
+            let result = model.lidStatus == .following ? "沿用系统设置" :
+                model.lidMode == .takeOver ? "持续补发中" : "已提交合盖防休眠请求"
             label(mode + " · " + result, x: 16, y: y, width: 316, size: 12,
                   weight: .medium, color: Palette.selectedText)
             y += 23
-            if model.lidMode == .takeOver && BatteryLidPolicy.usesBattery(model.battery) {
+            if model.lidMode == .takeOver && LidMaintenance.usesBattery(model.battery) {
                 let cutoff = model.prefs.lowBattery ? "低于 \(model.prefs.threshold)% 自动停止" : "低电量保护已关闭"
-                label("电池供电 · 合盖持续补发 · " + cutoff, x: 16, y: y, width: 318, size: 12, color: Palette.muted)
+                label("电池供电 · " + cutoff, x: 16, y: y, width: 318, size: 12, color: Palette.muted)
                 y += 23
             }
             switch model.lidTrial {
@@ -314,7 +315,7 @@ final class Panel: SessionView {
                 y += notice("上次合盖 \(seconds) 秒，未检测到系统睡眠。", x: 16, y: y, width: 318, color: Palette.selectedSymbol) + 10
             default:
                 let hint = model.lidTrial == .tooShort ? "合盖时间较短。请合盖至少 10 秒再打开。" :
-                    model.trackingAvailable ? "合盖至少 10 秒再打开，可在这里查看是否睡眠。" : "合盖事件不可用，无法验证实际效果。"
+                    model.trackingAvailable ? "开盖后可查看是否睡眠，详情见设置里的合盖记录。" : "合盖事件不可用，无法验证实际效果。"
                 y += notice(hint, x: 16, y: y, width: 318, color: Palette.muted) + 10
             }
         }

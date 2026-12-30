@@ -16,6 +16,22 @@ final class Model: NSObject, ObservableObject {
     @Published private(set) var renewalCount = 0
     @Published private(set) var batteryRenewalCount = 0
     private var pendingBatteryRenewal = false
+    private var pendingCause: RenewalSchedule.Cause?
+    private var requestContext = ""
+    private var requestTime: Date?
+    private(set) var history = LidHistory()
+
+    private func powerLabel(_ source: PowerSource?) -> String {
+        switch source {
+        case .battery(let b): (b.pluggedIn ? "接电" : "电池") + " \(b.percent)%"
+        case .noBattery: "无电池"
+        default: "电源未知"
+        }
+    }
+    private var lidContext: String {
+        let position = lidMonitor.isClosed.map { $0 ? "合盖" : "开盖" } ?? "未监测"
+        return position + " · " + powerLabel(lidMonitor.source ?? battery)
+    }
     @Published private(set) var lidMode: LidMode?
     @Published private(set) var trackingAvailable = true
     var lidOn: Bool { lidStatus.enabled }
@@ -76,24 +92,57 @@ final class Model: NSObject, ObservableObject {
            let old = try? decoder.decode(Session.self, from: data), !old.expired(at: Date()) {
             suspended = old
         } else { defaults.removeObject(forKey: "session") }
-        lid.onReply = { [weak self] command, status in self?.lidResponse(command, status) }
+        lid.onReply = { [weak self] command, receipt in self?.lidResponse(command, receipt) }
+        lidMonitor.onLid = { [weak self] closed in
+            guard let self else { return }
+            self.history.lid(closed, context: self.powerLabel(self.lidMonitor.source ?? self.battery))
+            self.objectWillChange.send()
+        }
+        lidMonitor.onWillSleep = { [weak self] in
+            guard let self else { return }
+            if let last = self.history.lastSuccess {
+                self.history.record("睡眠前最近成功 · " + last.text, at: last.time)
+            }
+            self.history.record("收到系统将睡眠通知 · " + self.lidContext)
+            self.objectWillChange.send()
+        }
+        lidMonitor.onWake = { [weak self] in
+            self?.history.record("系统已唤醒")
+            self?.objectWillChange.send()
+        }
+        lidMonitor.onKernelRecord = { [weak self] record in
+            guard let seconds = record.lidSleep(since: 0) else { return }
+            self?.history.slept(at: Date(timeIntervalSince1970: record.sleep), seconds: seconds)
+        }
         lidMonitor.onPolicyChange = { [weak self] sleep in
-            guard let self, sleep, self.lidStatus == .following, self.lidAllowed else { return }
+            guard let self else { return }
+            self.history.record("系统读数 · " + (sleep ? "合盖会睡眠" : "合盖不触发睡眠") + " · " + self.lidContext)
+            self.objectWillChange.send()
+            guard sleep, self.lidStatus == .following, self.lidAllowed else { return }
             self.setLid(.automatic)
         }
         lidMonitor.onResult = { [weak self] result in
             self?.lidTrial = result
             self?.lidSleepSeconds = nil
+            switch result {
+            case .slept: self?.history.record("合盖期间检测到系统睡眠")
+            case .noSleepObserved(let seconds): self?.history.record("合盖 \(seconds) 秒，未检测到系统睡眠")
+            case .tooShort: self?.history.record("合盖少于 10 秒，无法判定")
+            }
         }
         lidMonitor.onSleepEvidence = { [weak self] seconds in
             self?.lidTrial = .slept
             self?.lidSleepSeconds = seconds
         }
-        lidMonitor.onRenew = { [weak self] batteryMaintenance in
+        lidMonitor.onRenew = { [weak self] cause, batteryClosed in
             guard let self, self.lidMode == .takeOver, self.lidOn, self.lidAllowed, !self.lid.waiting,
-                  self.session?.expired(at: Date()) == false else { return }
-            self.pendingBatteryRenewal = batteryMaintenance
+                  self.session?.expired(at: Date()) == false else { return false }
+            self.pendingCause = cause
+            self.pendingBatteryRenewal = batteryClosed
+            self.requestContext = self.lidContext
+            self.requestTime = Date()
             self.lid.send(.renew)
+            return true
         }
         if recoverLid, FileManager.default.fileExists(atPath: Storage.journal.path) {
             recovering = true
@@ -108,8 +157,8 @@ final class Model: NSObject, ObservableObject {
         Task {
             count = await Task.detached(priority: .utility) { Health.clientCount() }.value
             checking = false
-            if crowded {
-                NSLog("RootDomainUserClient high: %d", count ?? -1)
+            if crowded || count == nil {
+                NSLog("RootDomainUserClient high or unavailable: %d", count ?? -1)
                 if lidOn && !lidBusy { setLid(.stop) }
             }
         }
@@ -120,19 +169,27 @@ final class Model: NSObject, ObservableObject {
             guard LidMode(command) != nil, lidAllowed, lidStatus != .restoreFailed,
                   session?.expired(at: Date()) == false else { return }
             trackingAvailable = lidMonitor.start()
-            if !trackingAvailable && command == .automatic {
-                lidWarning = "无法监听合盖状态，请选择主动接管或重新打开应用。"
+            guard trackingAvailable else {
+                lidWarning = "无法监听合盖状态，未开启合盖保护。请重新打开应用。"
+                history.record("无法监听合盖状态")
                 return
             }
+            if lidMonitor.source == nil { lidMonitor.powerChanged(battery ?? PowerSource.read()) }
+            requestContext = lidContext
+            lidMonitor.disableRenewal()
         } else {
             guard recovering || lidStatus.needsCleanup || lidBusy else { return }
+            requestContext = lidContext
             lidMonitor.checkLastSleep()
             lidMonitor.stop()
         }
-        lidMonitor.disableRenewal()
+        pendingCause = nil
+        let action = command == .stop ? "请求撤销" : command == .takeOver ? "选择主动接管" : "选择自动跟随"
+        history.record(action + " · " + requestContext)
         pendingBatteryRenewal = false
         lidBusy = true
         lidWarning = nil
+        requestTime = Date()
         lid.send(command)
     }
 
@@ -141,8 +198,13 @@ final class Model: NSObject, ObservableObject {
         lidOn ? prefs.protections.union([.system]) : prefs.protections
     }
 
-    private func lidResponse(_ command: LidCommand?, _ status: LidStatus) {
+    private func lidResponse(_ command: LidCommand?, _ receipt: LidReceipt) {
+        let status = receipt.status
+        history.response(receipt, to: command, cause: pendingCause, context: requestContext, sent: requestTime)
+        requestTime = nil
+        pendingCause = nil
         if command == .renew && (status == .requested || status == .snapshotPending) {
+            guard receipt.code == 0 else { return }
             renewalCount += 1
             if pendingBatteryRenewal { batteryRenewalCount += 1 }
             pendingBatteryRenewal = false
@@ -169,7 +231,7 @@ final class Model: NSObject, ObservableObject {
         case .restoreFailed: lidWarning = "无法确认是否已撤销本次合盖请求，请保持开盖并重试。"
         }
         if let lidWarning { NSLog("%@", lidWarning) }
-        if lidOn && (session == nil || crowded) { setLid(.stop); return }
+        if lidOn && (session == nil || crowded || count == nil) { setLid(.stop); return }
         if session != nil {
             do { try assertions.apply(effectiveProtections) }
             catch { stop(); message = "无法更新防休眠请求，" + error.localizedDescription }
@@ -223,6 +285,7 @@ final class Model: NSObject, ObservableObject {
         do { try assertions.apply(effectiveProtections) }
         catch { message = "操作未完成，" + error.localizedDescription; return }
         discard()
+        history.begin(at: Date())
         session = next
         if let data = try? JSONEncoder().encode(next) { defaults.set(data, forKey: "session") }
         configureBattery()
@@ -247,7 +310,11 @@ final class Model: NSObject, ObservableObject {
         guard session != nil, prefs.lowBattery || lidMode == .takeOver else { return }
         monitor.start { [weak self] source in
             guard let self else { return }
+            let old = self.battery
             self.battery = source
+            if old == nil || LidMaintenance.usesBattery(old) != LidMaintenance.usesBattery(source) {
+                self.history.record("供电更新 · " + self.powerLabel(source))
+            }
             if case .battery(let value) = source, value.shouldStop(self.prefs) {
                 self.stop(reason: self.batteryStop)
             } else {
@@ -329,7 +396,10 @@ final class Model: NSObject, ObservableObject {
         if !lidStatus.needsCleanup && !lidBusy && lidStatus != .disconnected { lidWarning = nil }
         session = nil
         time = ""
-        if wasRunning { discard() }
+        if wasRunning {
+            history.finish(reason ?? (quitting ? "退出应用" : "手动结束会话"))
+            discard()
+        }
         message = reason
         do { try assertions.apply([]) }
         catch { message = "操作未完成，" + error.localizedDescription + "，请退出应用" }

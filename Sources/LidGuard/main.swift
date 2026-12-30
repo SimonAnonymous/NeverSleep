@@ -8,6 +8,8 @@ private final class LidDeviceIO: LidDevice {
     enum Failure: Error { case unavailable, rejected }
     private var port: io_connect_t = 0
     private var attempted = false
+    private(set) var lastCode: Int32?
+    func resetCode() { lastCode = nil }
     private var baseline: Bool?
 
     deinit { if port != 0 { IOServiceClose(port) } }
@@ -60,6 +62,7 @@ private final class LidDeviceIO: LidDevice {
         var value: UInt64 = disabled ? 1 : 0
         let status = IOConnectCallScalarMethod(port, UInt32(kPMSetClamshellSleepState),
                                                 &value, 1, nil, nil)
+        if lastCode == nil || lastCode == 0 { lastCode = status }
         guard status == kIOReturnSuccess else { throw Failure.rejected }
     }
 }
@@ -78,18 +81,26 @@ private func run() -> Int32 {
           let lock = Storage.lock("lid.lock") else { return 1 }
     defer { close(lock) }
     signal(SIGPIPE, SIG_IGN)
-    var lease = LidLease(device: LidDeviceIO(), journal: Storage.journal, boot: boot)
+    let device = LidDeviceIO()
+    var lease = LidLease(device: device, journal: Storage.journal, boot: boot)
     do { try lease.restore() } catch { return 2 }
-    return handle(&lease)
+    return handle(&lease, device: device)
 }
 
-private func handle<D: LidDevice>(_ lease: inout LidLease<D>) -> Int32 {
-    // One-byte requests and replies. EOF is our crash/quit cleanup path.
+private func handle<D: LidDevice>(_ lease: inout LidLease<D>, device: LidDeviceIO? = nil) -> Int32 {
+    // EOF is the crash/quit cleanup path, even when the parent cannot read the reply.
     var command: UInt8 = 0
     while read(STDIN_FILENO, &command, 1) == 1 {
         guard let request = LidCommand(rawValue: command) else { break }
-        var reply = lease.perform(request).rawValue
-        if write(STDOUT_FILENO, &reply, 1) != 1 { break }
+        device?.resetCode()
+        let status = lease.perform(request)
+        var code = device?.lastCode
+        #if DEBUG
+        if device == nil && status == .requested { code = 0 }
+        #endif
+        let reply = LidReceipt(status, code: code).bytes
+        let sent = reply.withUnsafeBytes { write(STDOUT_FILENO, $0.baseAddress, $0.count) }
+        if sent != reply.count { break }
     }
     do { try lease.restore() } catch { return 3 }
     return 0

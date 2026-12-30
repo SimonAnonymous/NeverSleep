@@ -508,34 +508,34 @@ private func temporaryFile() -> URL {
     #expect(replies.acknowledged() == .stop)
 }
 
-@Test func maintenanceOnlyForExplicitTakeoverOnBatteryWithLidClosed() {
+@Test func explicitTakeoverContinuesAcrossEveryPowerAndLidState() {
     for active in [false, true] {
         for closed in [false, true] {
             for battery in [false, true] {
-                var policy = BatteryLidPolicy()
+                var policy = LidMaintenance()
                 policy.takeover = active
                 policy.closed = closed
                 policy.onBattery = battery
-                #expect(policy.maintain == (active && closed && battery))
+                #expect(policy.maintain == active)
             }
         }
     }
-    #expect(!BatteryLidPolicy.usesBattery(.unknown))
-    #expect(!BatteryLidPolicy.usesBattery(.noBattery))
-    #expect(!BatteryLidPolicy.usesBattery(nil))
+    #expect(!LidMaintenance.usesBattery(.unknown))
+    #expect(!LidMaintenance.usesBattery(.noBattery))
+    #expect(!LidMaintenance.usesBattery(nil))
 }
 
 @Test func batteryCutoffIsIndependentOfLidPolicy() throws {
     let low = try #require(Battery(current: 19, maximum: 100, pluggedIn: false))
     let ac = try #require(Battery(current: 19, maximum: 100, pluggedIn: true))
     var prefs = Preferences()
-    #expect(BatteryLidPolicy.usesBattery(.battery(low)))
-    #expect(!BatteryLidPolicy.usesBattery(.battery(ac)))
+    #expect(LidMaintenance.usesBattery(.battery(low)))
+    #expect(!LidMaintenance.usesBattery(.battery(ac)))
     #expect(low.shouldStop(prefs))
     #expect(!ac.shouldStop(prefs))
     prefs.lowBattery = false
     #expect(!low.shouldStop(prefs))
-    #expect(BatteryLidPolicy.usesBattery(.battery(low)))
+    #expect(LidMaintenance.usesBattery(.battery(low)))
 }
 
 @Test func threeMinutesOnBatteryKeepOneAcquisitionAndStopOnModeChange() {
@@ -545,12 +545,12 @@ private func temporaryFile() -> URL {
     let file = temporaryFile()
     defer { try? FileManager.default.removeItem(at: file) }
     var lease = LidLease(device: fake, journal: file, boot: "test")
-    var policy = BatteryLidPolicy()
+    var policy = LidMaintenance()
     policy.takeover = true
     policy.closed = true
     policy.onBattery = true
     #expect(lease.perform(.takeOver) == .requested)
-    let ticks = Int(180 / BatteryLidPolicy.interval)
+    let ticks = Int(180 / LidMaintenance.interval)
     for _ in 0..<ticks where policy.maintain {
         #expect(lease.perform(.renew) == .requested)
     }
@@ -563,4 +563,123 @@ private func temporaryFile() -> URL {
     #expect(fake.changes.count == ticks + 2)
     #expect(fake.changes.last == false)
     #expect(!FileManager.default.fileExists(atPath: file.path))
+}
+
+@Test func explicitMaintenanceSurvivesOpenCloseAndPowerTransitions() {
+    let fake = Fake()
+    let file = temporaryFile()
+    defer { try? FileManager.default.removeItem(at: file) }
+    var lease = LidLease(device: fake, journal: file, boot: "test")
+    var policy = LidMaintenance()
+    var schedule = RenewalSchedule()
+    policy.takeover = true
+    #expect(lease.perform(.takeOver) == .requested)
+    var count = 0, batteryClosed = 0
+    for second in 1...480 {
+        policy.closed = second > 120 && second <= 360
+        policy.onBattery = second <= 240
+        if policy.maintain && schedule.accept(.periodic, at: Double(second)) {
+            #expect(lease.perform(.renew) == .requested)
+            count += 1
+            if policy.batteryClosed { batteryClosed += 1 }
+        }
+    }
+    #expect(count == 480)
+    #expect(batteryClosed == 120)
+    #expect(fake.connects == 1)
+    #expect(lease.perform(.stop) == .off)
+    #expect(fake.changes.count == 482)
+    #expect(lease.perform(.renew) == .off)
+    #expect(fake.changes.count == 482)
+}
+
+@Test func adjacentRenewalsDoNotBurstOrBackfill() {
+    var schedule = RenewalSchedule()
+    #expect(schedule.accept(.periodic, at: 1) == true)
+    #expect(schedule.accept(.lid, at: 1.03) == false)
+    #expect(schedule.accept(.power, at: 1.07) == false)
+    #expect(schedule.accept(.activity, at: 1.4) == true)
+    #expect(schedule.accept(.environment, at: 1.5) == false)
+    #expect(schedule.accept(.periodic, at: 100) == true)
+    #expect(schedule.accept(.periodic, at: 100) == false)
+}
+
+@Test func helperReceiptSeparatesNoCallSuccessAndKernelError() {
+    for code: Int32? in [nil, 0, Int32(bitPattern: 0xe00002c7), Int32.min, Int32.max] {
+        let value = LidReceipt(.requested, code: code)
+        #expect(value.bytes.count == LidReceipt.length)
+        #expect(LidReceipt(bytes: value.bytes) == value)
+    }
+    #expect(LidReceipt(bytes: [1]) == nil)
+    #expect(LidReceipt(bytes: [255,1,0,0,0,0]) == nil)
+    #expect(LidReceipt(bytes: [1,3,0,0,0,0]) == nil)
+}
+
+@Test func historyKeepsUsefulEventsAfterManyTicksAndAfterStop() {
+    var h = LidHistory()
+    let origin = Date(timeIntervalSince1970: 100)
+    h.begin(at: origin)
+    let receipt = LidReceipt(.requested, code: 0)
+    for i in 0..<7200 {
+        h.response(receipt, to: .renew, cause: .periodic, context: "开盖", at: origin.addingTimeInterval(Double(i)))
+    }
+    #expect(h.events.count == 2)
+    #expect(h.lastSuccess?.time == origin.addingTimeInterval(7199))
+    h.lid(true, context: "电池", at: origin.addingTimeInterval(7200))
+    h.response(receipt, to: .renew, cause: .lid, context: "合盖", at: origin.addingTimeInterval(7201))
+    h.slept(at: origin.addingTimeInterval(7300), seconds: 27)
+    h.finish("定时结束", at: origin.addingTimeInterval(8000))
+    h.response(LidReceipt(.off, code: 0), to: .stop, cause: nil, context: "开盖")
+    #expect(h.events.contains { $0.text.contains("合盖前最后成功") && $0.time == origin.addingTimeInterval(7199) })
+    #expect(h.events.contains { $0.text.contains("27 秒") })
+    #expect(h.lastSuccess?.time == origin.addingTimeInterval(7201))
+    let span = h.evidenceWindow(at: origin.addingTimeInterval(9000))
+    #expect(span?.duration == 300)
+    #expect(span?.end == origin.addingTimeInterval(7310))
+    for i in 0..<256 { h.record("变更 \(i)") }
+    #expect(h.events.count == LidHistory.capacity)
+    h.begin(at: Date())
+    #expect(h.sleepTime == nil && h.lastSuccess == nil && h.events.count == 1)
+}
+
+@Test func systemLogParserOnlyReturnsWhitelistedPowerEvents() {
+    let t = "2026-01-02 03:04:05.678 Df "
+    #expect(LidEvidence(t + "powerd[1:2] EvaluateClamshell. Disable :  0 because {other}")?.kind == .cleared)
+    #expect(LidEvidence(t + "powerd[1:2] EvaluateClamshell. Disable :  1 because {other}")?.kind == .applied)
+    #expect(LidEvidence(t + "powerd[1:2] Entering Sleep state due to 'Clamshell Sleep'")?.kind == .slept)
+    #expect(LidEvidence(t + "loginwindow[1:a] closed=1, shouldSleepWhenClosed=1")?.kind == .closedSleep)
+    #expect(LidEvidence(t + "loginwindow[1:a] closed=1, shouldSleepWhenClosed=0")?.kind == .closedAllow)
+    #expect(LidEvidence(t + "loginwindow[1:a] closed=0, shouldSleepWhenClosed=0")?.kind == .opened)
+    #expect(LidEvidence(t + "powerd[1:2] Received kIOMessageSystemWillSleep")?.kind == .willSleep)
+    #expect(LidEvidence(t + "powerd[1:2] system process unrelated message") == nil)
+    #expect(LidEvidence(t + "other[1:2] Entering Sleep state due to 'Clamshell Sleep'") == nil)
+}
+
+@Test func unconfirmedOrFailedWriteDoesNotCountAsSuccess() {
+    var h = LidHistory()
+    h.begin(at: Date())
+    h.response(LidReceipt(.following), to: .automatic, cause: nil, context: "开盖")
+    #expect(h.lastSuccess == nil)
+    h.response(LidReceipt(.renewalFailed, code: Int32(bitPattern: 0xe00002c7)), to: .renew, cause: .periodic, context: "合盖")
+    #expect(h.lastSuccess == nil)
+    #expect(h.events.last?.text.contains("0xE00002C7") == true)
+}
+
+@Test func newSleepPolicyMayFollowAnOrdinaryWriteImmediatelyButCannotLoop() {
+    var schedule = RenewalSchedule()
+    #expect(schedule.accept(.periodic, at: 101) == true)
+    #expect(schedule.accept(.policy, at: 101.133) == true)
+    #expect(schedule.accept(.policy, at: 101.134) == false)
+    #expect(schedule.accept(.lid, at: 101.15) == false)
+    #expect(schedule.accept(.policy, at: 101.5) == false)
+    #expect(schedule.accept(.periodic, at: 102.14) == true)
+    #expect(schedule.accept(.policy, at: 102.15) == true)
+}
+
+@Test func aSkippedRenewalIsNotASuccess() {
+    var history = LidHistory()
+    history.begin(at: Date())
+    history.response(LidReceipt(.requested), to: .renew, cause: .periodic, context: "开盖")
+    #expect(history.lastSuccess == nil)
+    #expect(!history.events.last!.text.contains("已接受"))
 }

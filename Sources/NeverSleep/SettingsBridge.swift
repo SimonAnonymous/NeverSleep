@@ -12,6 +12,7 @@ struct SettingsSnapshot: Equatable, Codable {
     let renewals: Int
     let batteryRenewals: Int
     let totals: String
+    let history: LidHistory
     let message: String?
     let access: NoticePermission
     let requesting: Bool
@@ -24,6 +25,7 @@ struct SettingsSnapshot: Equatable, Codable {
         count = m.count
         renewals = m.renewalCount
         batteryRenewals = m.batteryRenewalCount
+        history = m.history
         totals = "\(m.totals.2) / \(m.totals.0) / \(m.totals.1)"
         message = m.settingsError
         access = m.notificationAccess
@@ -78,6 +80,9 @@ final class SettingsBridge {
     private var previous: SettingsSnapshot?
     private var ready = false
     var visible: Bool { task?.isRunning == true && ready }
+    #if DEBUG
+    var previewProcess: Process? { task }
+    #endif
 
     func open(_ model: Model) {
         model.refreshLogin()
@@ -179,13 +184,23 @@ final class SettingsDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
                     switch packet {
                     case .update(let snapshot): update(snapshot)
                     case .activate: show()
-                    case .close: NSApp.terminate(nil); return
+                    case .close: parentClosed()
                     }
                 }
             } catch { NSLog("读取设置状态失败：%@", error.localizedDescription) }
             // The resident process exited, even if it could not send a close command.
-            NSApp.terminate(nil)
+            parentClosed()
         }
+    }
+
+    // AppKit can postpone termination while a sheet is being presented.
+    // This process owns no settings or power requests. Once the parent has
+    // closed the channel, the sheet must not keep a detached window alive.
+    private func parentClosed() -> Never {
+        authorization?.cancel()
+        if let window, let sheet = window.attachedSheet { window.endSheet(sheet) }
+        window?.orderOut(nil)
+        exit(EXIT_SUCCESS)
     }
 
     private func update(_ snapshot: SettingsSnapshot) {
@@ -212,7 +227,15 @@ final class SettingsDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         if CommandLine.arguments.contains("--preview") {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { [weak self] in
                 snapshotView(scroll, "settings")
-                self?.send(.ready)
+                form.subviews.compactMap { $0 as? CommandButton }
+                    .first { $0.title == "查看合盖记录" }?.performClick(nil)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                    if let sheet = window.attachedSheet, let view = sheet.contentView as? HistoryView {
+                        snapshotView(view, "lid-history")
+                        // Leave the sheet open for the parent-disconnect regression.
+                        self?.send(.ready)
+                    }
+                }
             }
             return
         }
@@ -226,7 +249,7 @@ final class SettingsDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     }
     private func send(_ edit: SettingsEdit) {
         do { try writeLine(edit, to: .standardOutput) }
-        catch { NSApp.terminate(nil) }
+        catch { parentClosed() }
     }
 
     private func edit(_ edit: SettingsEdit) {
