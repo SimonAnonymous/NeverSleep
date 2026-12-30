@@ -6,7 +6,8 @@ let package = Package(
     platforms: [.macOS(.v13)],
     targets: [
         .target(name: "WakeCore"),
-        .executableTarget(name: "NeverSleep", dependencies: ["WakeCore"]),
+        .target(name: "LidEvents"),
+        .executableTarget(name: "NeverSleep", dependencies: ["WakeCore", "LidEvents"]),
         .executableTarget(name: "LidGuard", dependencies: ["WakeCore"]),
         .testTarget(name: "WakeCoreTests", dependencies: ["WakeCore"]),
     ]

@@ -10,7 +10,11 @@ final class Model: NSObject, ObservableObject {
     @Published private(set) var count: Int?
     @Published private(set) var checking = false
     @Published private(set) var battery: PowerSource?
-    @Published private(set) var lidOn = false
+    @Published private(set) var lidStatus: LidStatus = .off
+    @Published private(set) var lidTrial: LidTrial.Result?
+    @Published private(set) var trackingAvailable = true
+    var lidOn: Bool { lidStatus.enabled }
+    var lidAllowed: Bool { !crowded && count != nil && session != nil && !lidBusy }
     @Published private(set) var lidBusy = false
     @Published private(set) var login = SMAppService.mainApp.status
     @Published var mode = 0
@@ -28,6 +32,7 @@ final class Model: NSObject, ObservableObject {
     private let defaults: UserDefaults
     private let notices = Notices()
     private let lid = LidClient()
+    private let lidMonitor = LidMonitor()
     private let monitor = BatteryMonitor()
     private var assertions = Assertions(SystemDriver())
     private var deadlineTimer: Timer?
@@ -51,10 +56,15 @@ final class Model: NSObject, ObservableObject {
            let old = try? decoder.decode(Session.self, from: data), !old.expired(at: Date()) {
             suspended = old
         } else { defaults.removeObject(forKey: "session") }
-        lid.onReply = { [weak self] code in self?.lidResponse(code) }
+        lid.onReply = { [weak self] status in self?.lidResponse(status) }
+        lidMonitor.onPolicyChange = { [weak self] sleep in
+            guard let self, sleep, self.lidStatus == .following, self.lidAllowed else { return }
+            self.setLid(.automatic)
+        }
+        lidMonitor.onResult = { [weak self] in self?.lidTrial = $0 }
         if recoverLid, FileManager.default.fileExists(atPath: Storage.journal.path) {
             recovering = true
-            setLid(false)
+            setLid(.stop)
         }
         checkHealth()
     }
@@ -67,36 +77,53 @@ final class Model: NSObject, ObservableObject {
             checking = false
             if crowded {
                 NSLog("RootDomainUserClient high: %d", count ?? -1)
-                if lidOn && !lidBusy { setLid(false) }
+                if lidOn && !lidBusy { setLid(.stop) }
             }
         }
     }
 
-    func setLid(_ value: Bool) {
-        #if DEBUG
-        if CommandLine.arguments.contains("--check-ui") { return }
-        #endif
-        if value {
-            guard session != nil, !lidBusy, let count, count < Health.caution else { return }
+    func setLid(_ command: LidCommand) {
+        if command != .stop {
+            guard lidAllowed, lidStatus != .restoreFailed else { return }
+            if !lidOn || command == .takeOver { lidTrial = nil }
+            trackingAvailable = lidMonitor.start()
+            if !trackingAvailable && command == .automatic {
+                lidWarning = "无法监听合盖状态，请选择主动接管或重新打开应用。"
+                return
+            }
+        } else {
+            guard recovering || lidStatus.needsCleanup || lidBusy else { return }
+            lidMonitor.stop()
         }
-        guard value || recovering || lidOn || lidBusy else { return }
         lidBusy = true
         lidWarning = nil
-        lid.set(value)
+        lid.send(command)
     }
 
-    private func lidResponse(_ code: UInt8) {
+    private var effectiveProtections: Set<Kind> {
+        // A disks-only session also needs idle system protection while the lid is closed.
+        lidOn ? prefs.protections.union([.system]) : prefs.protections
+    }
+
+    private func lidResponse(_ status: LidStatus) {
         lidBusy = false
         recovering = false
-        lidOn = code == 1 || code == 3
-        switch code {
-        case 0, 1: lidWarning = nil
-        case 5: lidWarning = "系统当前已设置合盖不触发休眠，本应用未改动原设置。"
-        case 2: lidWarning = "合盖模式不可用，已保留系统原有设置。"
-        default: lidWarning = "无法确认合盖状态，请退出并重新打开应用检查恢复情况。"
+        lidStatus = status
+        if !lidOn { lidMonitor.stop() }
+        switch status {
+        case .off, .requested, .following, .snapshotPending: lidWarning = nil
+        case .unavailable: lidWarning = "未读到合盖状态。请在带内置显示屏的 Mac 上开盖后重试。"
+        case .changed: lidWarning = "合盖策略刚刚变化，请重新开启。"
+        case .rejected: lidWarning = "系统未接受本次合盖请求。请检查电源管理连接数，或重开应用。"
+        case .disconnected: lidWarning = "合盖助手无响应，请保持开盖并重开应用检查恢复情况。"
+        case .restoreFailed: lidWarning = "无法确认是否已撤销本次合盖请求，请保持开盖并重试。"
         }
         if let lidWarning { NSLog("%@", lidWarning) }
-        if code == 1 && (session == nil || crowded) { setLid(false) }
+        if lidOn && (session == nil || crowded) { setLid(.stop); return }
+        if session != nil {
+            do { try assertions.apply(effectiveProtections) }
+            catch { stop(); message = "无法更新防休眠请求，" + error.localizedDescription }
+        }
     }
 
     private func update(from previous: Preferences) {
@@ -104,7 +131,7 @@ final class Model: NSObject, ObservableObject {
         if let data = try? JSONEncoder().encode(prefs) { defaults.set(data, forKey: "preferences") }
         if session != nil {
             if previous.protections != prefs.protections {
-                do { try assertions.apply(prefs.protections) }
+                do { try assertions.apply(effectiveProtections) }
                 catch { stop(); message = "操作未完成，" + error.localizedDescription }
             }
             if previous.lowBattery != prefs.lowBattery || previous.threshold != prefs.threshold {
@@ -132,7 +159,7 @@ final class Model: NSObject, ObservableObject {
             message = batteryStop
             return
         }
-        do { try assertions.apply(prefs.protections) }
+        do { try assertions.apply(effectiveProtections) }
         catch { message = "操作未完成，" + error.localizedDescription; return }
         discard()
         session = next
@@ -214,7 +241,10 @@ final class Model: NSObject, ObservableObject {
         healthTimer = nil
         monitor.stop()
         battery = nil
-        if !recovering && (lidOn || lidBusy) { setLid(false) }
+        if !recovering && (lidStatus.needsCleanup || lidBusy) { setLid(.stop) }
+        lidMonitor.stop()
+        lidTrial = nil
+        if !lidStatus.needsCleanup && !lidBusy && lidStatus != .disconnected { lidWarning = nil }
         session = nil
         time = ""
         if wasRunning { discard() }

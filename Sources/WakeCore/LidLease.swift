@@ -23,14 +23,31 @@ public protocol LidDevice {
     func setDisabled(_ disabled: Bool) throws
 }
 
-/// Own only a transition from "closing sleeps" to "closing does not sleep".
-/// Never clear a pre-existing override. A reboot invalidates the journal.
+/// The helper protocol uses one byte per command and acknowledgement.
+public enum LidCommand: UInt8, Sendable {
+    case stop = 0, automatic = 1, takeOver = 2
+}
+
+public enum LidStatus: UInt8, Sendable {
+    case off = 0, requested = 1, rejected = 2, restoreFailed = 3, disconnected = 4
+    case following = 5, unavailable = 6, changed = 7, snapshotPending = 8
+
+    public var enabled: Bool {
+        self == .following || self == .requested || self == .snapshotPending
+    }
+
+    public var needsCleanup: Bool { enabled || self == .restoreFailed }
+}
+
+/// AppleClamshellCausesSleep is an aggregate snapshot. It is not an ownership
+/// token and is not guaranteed to change synchronously with a successful write.
 public struct LidLease<Device: LidDevice> {
-    public enum Failure: Error { case unavailable, unconfirmed, alreadyOverridden }
+    public enum Failure: Error { case unavailable, changed }
     private let device: Device
     private let journal: URL
     private let boot: String
-    public private(set) var active = false
+    public private(set) var status: LidStatus = .off
+    public private(set) var active = false  // Owns a write that must be balanced.
 
     public init(device: Device, journal: URL, boot: String) {
         self.device = device
@@ -38,44 +55,93 @@ public struct LidLease<Device: LidDevice> {
         self.boot = boot
     }
 
-    public mutating func enable() throws {
+    public mutating func enable(takeOver: Bool = false) throws {
         guard !active else { return }
         guard let original = device.causesSleep() else { throw Failure.unavailable }
-        guard original else { throw Failure.alreadyOverridden }
+        if !original && !takeOver {
+            status = .following
+            return
+        }
         try device.prepareToEnable()
-        guard device.causesSleep() == true else { throw Failure.unavailable }
+        guard device.causesSleep() == original else { throw Failure.changed }
         try Data(boot.utf8).write(to: journal, options: .atomic)
         do {
             try device.setDisabled(true)
         } catch {
-            // A refused or cancelled command gives us no ownership.
             try FileManager.default.removeItem(at: journal)
             throw error
         }
         active = true
-        guard device.causesSleep() == false else {
-            // Even if the property lags behind the command, undo a successful write.
-            try device.setDisabled(false)
-            try FileManager.default.removeItem(at: journal)
-            active = false
-            throw Failure.unconfirmed
-        }
+        // A stale property must not make us immediately undo an accepted request.
+        status = device.causesSleep() == false ? .requested : .snapshotPending
     }
 
     public mutating func restore() throws {
-        guard active || FileManager.default.fileExists(atPath: journal.path) else { return }
         if !active {
+            status = .off
+            guard FileManager.default.fileExists(atPath: journal.path) else { return }
             guard try Data(contentsOf: journal) == Data(boot.utf8) else {
                 try FileManager.default.removeItem(at: journal)
                 return
             }
             active = true
         }
-        if device.causesSleep() != true {
-            try device.setDisabled(false)
-            guard device.causesSleep() == true else { throw Failure.unconfirmed }
-        }
-        try FileManager.default.removeItem(at: journal)
+        // Balance our write even if the registry still shows the pre-write value.
+        // An independent display, power or system rule may still inhibit sleep.
+        try device.setDisabled(false)
         active = false
+        status = .off
+        try FileManager.default.removeItem(at: journal)
+    }
+
+    public mutating func perform(_ command: LidCommand) -> LidStatus {
+        do {
+            switch command {
+            case .stop: try restore()
+            case .automatic, .takeOver: try enable(takeOver: command == .takeOver)
+            }
+            return status
+        } catch Failure.unavailable { return .unavailable }
+        catch Failure.changed { return .changed }
+        catch {
+            if command == .stop || active { return .restoreFailed }
+            return .rejected
+        }
+    }
+}
+
+/// Measure sleep independently of wall-clock adjustments and delayed delivery
+/// of lid notifications. A quick close/open is not enough to claim success.
+public struct LidTrial: Equatable, Sendable {
+    public struct Sample: Sendable, Equatable {
+        public let elapsed: TimeInterval
+        public let awake: TimeInterval
+        public init(elapsed: TimeInterval, awake: TimeInterval) {
+            self.elapsed = elapsed
+            self.awake = awake
+        }
+        public static func now() -> Sample {
+            Sample(elapsed: Double(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)) / 1e9,
+                   awake: Double(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)) / 1e9)
+        }
+    }
+    public enum Result: Equatable, Sendable {
+        case tooShort, slept, noSleepObserved(seconds: Int)
+    }
+    private var closedAt: Sample?
+    private var sleepNotified = false
+    public init() {}
+    public mutating func sleep() { if closedAt != nil { sleepNotified = true } }
+    public mutating func update(closed: Bool, at sample: Sample) -> Result? {
+        if closed {
+            if closedAt == nil { closedAt = sample }
+            return nil
+        }
+        guard let start = closedAt else { return nil }
+        defer { closedAt = nil; sleepNotified = false }
+        let total = sample.elapsed - start.elapsed
+        if sleepNotified || total - (sample.awake - start.awake) > 0.5 { return .slept }
+        guard total >= 10 else { return .tooShort }
+        return .noSleepObserved(seconds: Int(total))
     }
 }

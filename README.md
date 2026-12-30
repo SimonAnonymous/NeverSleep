@@ -34,12 +34,20 @@
 
 普通会话使用 [Apple 的空闲休眠断言](https://developer.apple.com/documentation/iokit/iopmlib_h/iopmassertiontypes)，系统仍可能因合盖、低电量或手动操作进入睡眠。使用外接显示器时，优先采用 [Apple 支持的合盖方式](https://support.apple.com/zh-cn/102501)。
 
-实验选项只在会话期间显示，每次需手动确认。它会临时改变整机的合盖行为，系统可能覆盖或拒绝请求。合盖前请主动锁屏，确保通风，切勿让运行中的电脑在包内工作。
+开启会话后，点击「合盖保持唤醒」并选择本次使用方式。合盖期间额外保持系统空闲唤醒，结束时恢复原选项。**合盖前请锁屏、保持通风，切勿装包运行。**
 
-- 仅辅助进程会调用 SDK 中的低层接口 `kPMSetClamshellSleepState`。该接口与系统版本有关，详见 [Apple XNU 实现](https://github.com/apple-oss-distributions/xnu/blob/main/iokit/Kernel/RootDomainUserClient.cpp)。应用不写 `SleepDisabled`，不请求管理员权限。
-- 默认不开启。整机 `RootDomainUserClient` 数量达到 900、计数不可用或无法确认原有合盖状态时拒绝开启。900 是本应用的保守阈值。
-- 每个应用实例最多启动一个辅助进程，辅助进程最多尝试打开一次根域连接。只有切换状态时才发出设置请求。会话停止或主进程退出时，辅助进程尝试撤销自己的更改。
-- 如果主程序和辅助进程同时异常退出，重开应用会检查同次开机内的恢复记录。系统状态由多个进程共享，无法保证与其他合盖工具并用时的恢复结果。出现恢复警告时保持开盖，退出其他同类工具，再重新打开应用复查。
+| 使用方式 | 适用场景 | 对系统的影响 |
+| --- | --- | --- |
+| 主动接管 | 需要本应用明确发出合盖防休眠请求 | 即便系统读数显示合盖不会休眠，也向内核提交一次请求。关闭开关、结束会话或退出时撤销。该设置由多个进程共享，请先退出同类工具，避免影响它们的设置 |
+| 自动跟随 | 外接显示器或已有其他管理方式 | 系统报告合盖不触发休眠时只监听。若后续报告合盖会触发休眠，再尝试接管。只监听期间关闭不会写入合盖设置 |
+
+**验证方法**　看到「已提交合盖防休眠请求」后，合盖至少 10 秒再开盖。再次打开面板，查看是否检测到系统睡眠。应用根据合盖通知、系统睡眠通知和两种时钟的差值判断。未检测到睡眠不能保证某个后台任务或网络连接正常，验证重要任务时请同时核对任务进度。
+
+- [Apple 的电源管理实现](https://github.com/apple-oss-distributions/xnu/blob/main/iokit/Kernel/IOPMrootDomain.cpp)中，`AppleClamshellCausesSleep` 反映多个条件的组合。应用将本次请求、系统读数和实际合盖结果分开显示，避免因读数没有及时刷新而立刻撤销请求。
+- 只有辅助进程调用 SDK 中的低层接口 `kPMSetClamshellSleepState`。该接口与系统版本有关，详见 [Apple XNU 实现](https://github.com/apple-oss-distributions/xnu/blob/main/iokit/Kernel/RootDomainUserClient.cpp)。应用不写 `SleepDisabled`，不请求管理员权限。
+- 默认不开启。整机 `RootDomainUserClient` 数量达到 900、计数不可用或无法读取合盖状态时不允许新接管。900 是本应用的保守阈值。
+- 每个应用实例最多启动一个辅助进程，辅助进程最多尝试打开一次根域连接。每次接管只设一次，无定时重复写入。主进程退出时，辅助进程通过管道关闭信号尝试撤销请求。
+- 主程序和辅助进程同时异常退出后，重新打开应用会检查同次开机内的恢复记录。出现恢复警告时请保持开盖并重试。macOS 仍可在低电量等情况下强制睡眠。
 
 ## 从源代码构建
 
@@ -58,7 +66,7 @@ open dist/NeverSleep.app
 ### 验证
 
 - `./scripts/test.sh` 用模拟设备检查断言增删、失败回滚、倒计时边界、电池阈值、合盖开关去重和异常恢复。
-- `./scripts/smoke.sh` 需要登录桌面并先退出正在运行的 NeverSleep。它会打开调试版，使用独立设置运行 6 秒真实会话，通过 `pmset -g assertions` 检查三类请求，并验证到期释放和退出。此测试不会开启合盖模式。加上 `--light` 或 `--dark` 可分别检查浅色与深色外观，不会改变系统设置。
+- `./scripts/smoke.sh` 需要登录桌面。它会打开调试版，使用独立设置运行 6 秒真实会话，通过 `pmset -g assertions` 检查三类请求，并验证到期释放和退出。测试辅助进程使用模拟合盖设备验证跟随、接管和到期清理，不改动系统合盖设置。加上 `--light` 或 `--dark` 可分别检查浅色与深色外观，不会改变系统设置。
 - 使用 `ioclasscount RootDomainUserClient` 可查看整机计数。其他应用也会影响该数值，可通过 `ioreg -r -c RootDomainUserClient -w0 | grep -E 'NeverSleep|LidGuard'` 检查归属。
 
 ### 实现和隐私

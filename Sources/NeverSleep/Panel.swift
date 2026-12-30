@@ -61,7 +61,8 @@ struct Panel: View {
             }
             HStack(spacing: 8) {
                 ForEach(Kind.allCases, id: \.self) { kind in
-                    let selected = model.prefs.protections.contains(kind)
+                    let required = model.lidOn && kind == .system
+                    let selected = required || model.prefs.protections.contains(kind)
                     Button { model.toggle(kind) } label: {
                         Label {
                             Text(kind.name)
@@ -73,11 +74,12 @@ struct Panel: View {
                             .frame(maxWidth: .infinity, minHeight: 32)
                     }
                     .buttonStyle(PanelButton(selected: selected))
-                    .accessibilityValue(selected ? "开" : "关")
-                    .help(kind == .disk ? "请求磁盘保持运转，包括支持此功能的外置盘。" : "至少保留一项。显示器保持唤醒时，系统也会保持唤醒。")
+                    .disabled(required)
+                    .accessibilityValue(required ? "合盖时保持开启" : (selected ? "开" : "关"))
+                    .help(required ? "合盖期间需要系统保持唤醒。关闭合盖选项后恢复原选择。" : kind == .disk ? "请求磁盘保持运转，包括支持此功能的外置盘。" : "至少保留一项。显示器保持唤醒时，系统也会保持唤醒。")
                 }
             }
-            if model.session != nil || model.lidOn || model.lidBusy { lidControl }
+            if model.session != nil || model.lidStatus.needsCleanup || model.lidBusy { lidControl }
             if model.battery == .unknown { note("电池读数不可用，低电量保护暂时失效。") }
             if model.crowded { note("电源管理资源紧张（\(model.count ?? 0)），已停用合盖功能。请保存工作并重启。") }
             if let warning = model.lidWarning { note(warning) }
@@ -101,16 +103,54 @@ struct Panel: View {
     }
 
     private var lidControl: some View {
-        Toggle("合盖保持唤醒（实验性）", isOn: Binding(get: { model.lidOn }, set: { enabled in
-            if enabled { model.confirmLid = true } else { model.setLid(false) }
-        }))
-        .toggleStyle(.switch).controlSize(.small)
-        .disabled(model.lidBusy || (!model.lidOn && (model.crowded || model.count == nil)))
-        .alert("本次会话允许合盖运行？", isPresented: $model.confirmLid) {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("合盖保持唤醒").font(.body.weight(.medium))
+                Spacer()
+                if model.lidBusy {
+                    ProgressView().controlSize(.small)
+                } else if model.lidStatus == .restoreFailed {
+                    Button("重试撤销") { model.setLid(.stop) }.controlSize(.small)
+                } else if model.lidStatus == .following {
+                    Button("主动接管") { model.confirmLid = true }.controlSize(.small)
+                } else if !model.lidOn {
+                    Text("实验性").font(.caption).foregroundStyle(palette.muted)
+                }
+                if model.lidStatus != .restoreFailed {
+                    Toggle("合盖保持唤醒", isOn: Binding(get: { model.lidOn }, set: { enabled in
+                        if enabled { model.confirmLid = true } else { model.setLid(.stop) }
+                    }))
+                    .labelsHidden().toggleStyle(.switch).controlSize(.small)
+                    .disabled(model.lidBusy || (!model.lidOn && !model.lidAllowed))
+                }
+            }
+            if model.lidOn && !model.lidBusy {
+                Label(model.lidStatus == .following ? "跟随系统 · 尚未接管" : "已提交合盖防休眠请求",
+                      systemImage: model.lidStatus == .following ? "eye" : "laptopcomputer")
+                    .font(.callout.weight(.medium)).foregroundStyle(palette.selectedText)
+                switch model.lidTrial {
+                case .slept:
+                    note("上次合盖期间检测到睡眠。请保持开盖，检查供电和其他防休眠工具。")
+                case .noSleepObserved(let seconds):
+                    Label("上次合盖 \(seconds) 秒，未检测到系统睡眠。", systemImage: "checkmark.circle")
+                        .font(.callout).foregroundStyle(palette.selectedSymbol)
+                case .tooShort:
+                    Text("合盖时间较短。请合盖至少 10 秒再打开。").font(.callout).foregroundStyle(palette.muted)
+                case nil:
+                    Text(model.trackingAvailable ? "合盖至少 10 秒再打开，可在这里查看是否睡眠。" : "合盖事件不可用，无法验证实际效果。")
+                        .font(.callout).foregroundStyle(palette.muted)
+                }
+            }
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .alert("本次会话如何保持合盖唤醒？", isPresented: $model.confirmLid) {
+            Button("主动接管") { model.setLid(.takeOver) }
+            if model.lidStatus != .following {
+                Button("自动跟随") { model.setLid(.automatic) }
+            }
             Button("取消", role: .cancel) {}
-            Button("仅本次开启") { model.setLid(true) }
         } message: {
-            Text("合盖前请手动锁屏，保持通风，切勿装包。此选项会临时影响全机合盖行为，系统可能覆盖它。")
+            Text("主动接管会向系统提交合盖防休眠请求，结束时清除这一共享设置，可能影响其他工具。请先退出同类工具。\n\n自动跟随仅在系统报告合盖会睡眠时接管。合盖前请锁屏、保持通风，切勿装包。")
         }
     }
 

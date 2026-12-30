@@ -8,6 +8,7 @@ private final class LidDeviceIO: LidDevice {
     enum Failure: Error { case unavailable, rejected }
     private var port: io_connect_t = 0
     private var attempted = false
+    private var baseline: Bool?
 
     deinit { if port != 0 { IOServiceClose(port) } }
 
@@ -21,15 +22,19 @@ private final class LidDeviceIO: LidDevice {
 
     private func connect() throws {
         if port == 0 && !attempted {
-            attempted = true
             guard let count = Health.clientCount(), count < Health.caution else { throw Failure.unavailable }
+            attempted = true
             port = IOPMFindPowerManagement(0)
         }
         guard port != 0 else { throw Failure.unavailable }
     }
 
     func prepareToEnable() throws {
-        guard let n = Health.clientCount(), n < Health.caution else { throw Failure.unavailable }
+        baseline = causesSleep()
+        guard baseline != nil else { throw Failure.unavailable }
+        if port != 0 {
+            guard let count = Health.clientCount(), count < Health.caution else { throw Failure.unavailable }
+        }
         try connect()
     }
 
@@ -38,17 +43,12 @@ private final class LidDeviceIO: LidDevice {
         if disabled {
             // A stop or a dead parent takes precedence over an in-flight open.
             var pfd = pollfd(fd: STDIN_FILENO, events: Int16(POLLIN), revents: 0)
-            guard poll(&pfd, 1, 0) == 0, causesSleep() == true else { throw Failure.unavailable }
+            guard poll(&pfd, 1, 0) == 0, causesSleep() == baseline else { throw Failure.unavailable }
         }
         var value: UInt64 = disabled ? 1 : 0
         let status = IOConnectCallScalarMethod(port, UInt32(kPMSetClamshellSleepState),
                                                 &value, 1, nil, nil)
         guard status == kIOReturnSuccess else { throw Failure.rejected }
-        // Give the registry a bounded window to publish the new state.
-        for _ in 0..<5 {
-            if causesSleep() == !disabled { break }
-            usleep(40_000)
-        }
     }
 }
 
@@ -68,26 +68,36 @@ private func run() -> Int32 {
     signal(SIGPIPE, SIG_IGN)
     var lease = LidLease(device: LidDeviceIO(), journal: Storage.journal, boot: boot)
     do { try lease.restore() } catch { return 2 }
+    return handle(&lease)
+}
+
+private func handle<D: LidDevice>(_ lease: inout LidLease<D>) -> Int32 {
     // One-byte requests and replies. EOF is our crash/quit cleanup path.
     var command: UInt8 = 0
     while read(STDIN_FILENO, &command, 1) == 1 {
-        var reply: UInt8
-        do {
-            if command == 1 {
-                try lease.enable()
-            } else {
-                try lease.restore()
-            }
-            reply = lease.active ? 1 : 0
-        } catch LidLease<LidDeviceIO>.Failure.alreadyOverridden {
-            reply = 5
-        } catch {
-            reply = lease.active ? 3 : 2
-        }
+        guard let request = LidCommand(rawValue: command) else { break }
+        var reply = lease.perform(request).rawValue
         if write(STDOUT_FILENO, &reply, 1) != 1 { break }
     }
     do { try lease.restore() } catch { return 3 }
     return 0
 }
+
+#if DEBUG
+// Reproduce an existing "No" snapshot through the actual pipe protocol without changing the Mac.
+private struct SimulatedLid: LidDevice {
+    func causesSleep() -> Bool? { false }
+    func prepareToEnable() {}
+    func setDisabled(_ disabled: Bool) {}
+}
+
+private func simulate() -> Int32 {
+    let journal = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: journal) }
+    var lease = LidLease(device: SimulatedLid(), journal: journal, boot: "simulation")
+    return handle(&lease)
+}
+if CommandLine.arguments.contains("--simulated-lid") { exit(simulate()) }
+#endif
 
 exit(run())

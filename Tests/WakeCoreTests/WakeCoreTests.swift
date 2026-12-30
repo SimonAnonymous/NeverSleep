@@ -12,8 +12,11 @@ private final class Fake: AssertionDriver, LidDevice {
     var refuse: Kind?
     var stuck: UInt32?
     var restoreFails = false
+    var stale = false
+    var refused = false
+    var connects = 0
     var changedWhileConnecting = false
-    func prepareToEnable() { if changedWhileConnecting { sleeps = false } }
+    func prepareToEnable() { connects += 1; if changedWhileConnecting { sleeps = false } }
 
     func create(_ kind: Kind) throws -> UInt32 {
         if refuse == kind { throw Fault.refused }
@@ -26,9 +29,9 @@ private final class Fake: AssertionDriver, LidDevice {
     }
     func causesSleep() -> Bool? { sleeps }
     func setDisabled(_ disabled: Bool) throws {
-        if !disabled && restoreFails { throw Fault.refused }
+        if refused || (!disabled && restoreFails) { throw Fault.refused }
         changes.append(disabled)
-        sleeps = !disabled
+        if !stale { sleeps = !disabled }
     }
 }
 
@@ -138,15 +141,15 @@ private func temporaryFile() -> URL {
     #expect(!FileManager.default.fileExists(atPath: file.path))
 }
 
-@Test func existingOverrideAndUnknownAreUntouched() throws {
+@Test func missingLidSensorNeverWrites() throws {
     let fake = Fake()
     let file = temporaryFile()
     var lease = LidLease(device: fake, journal: file, boot: "same")
-    for state in [false, nil] {
-        fake.sleeps = state
-        #expect(throws: (any Error).self) { try lease.enable() }
-        try lease.restore()
-    }
+    fake.sleeps = nil
+    #expect(lease.perform(.automatic) == .unavailable)
+    #expect(lease.perform(.takeOver) == .unavailable)
+    try lease.restore()
+    #expect(fake.connects == 0)
     #expect(fake.changes.isEmpty)
 }
 
@@ -179,4 +182,100 @@ private func temporaryFile() -> URL {
     try lease.restore()
     #expect(fake.changes.isEmpty)
     #expect(!FileManager.default.fileExists(atPath: file.path))
+}
+@Test func existingSystemPolicyCanBeFollowedWithoutOwningIt() throws {
+    let fake = Fake()
+    fake.sleeps = false
+    let file = temporaryFile()
+    var lease = LidLease(device: fake, journal: file, boot: "same")
+    try lease.enable()
+    #expect(lease.status == .following)
+    #expect(lease.status.enabled)
+    #expect(!lease.active)
+    #expect(fake.connects == 0)
+    #expect(fake.changes.isEmpty)
+    #expect(!FileManager.default.fileExists(atPath: file.path))
+    try lease.restore()
+    #expect(fake.changes.isEmpty)
+}
+
+@Test func activeTakeoverWorksWithExistingNoAndStaleSnapshot() {
+    let fake = Fake()
+    fake.sleeps = false
+    fake.stale = true
+    let file = temporaryFile()
+    defer { try? FileManager.default.removeItem(at: file) }
+    var lease = LidLease(device: fake, journal: file, boot: "test")
+    #expect(lease.perform(.automatic) == .following)
+    #expect(lease.perform(.takeOver) == .requested)
+    #expect(lease.perform(.takeOver) == .requested)
+    #expect(lease.active)
+    #expect(FileManager.default.fileExists(atPath: file.path))
+    #expect(fake.changes == [true])
+    #expect(lease.perform(.stop) == .off)
+    #expect(lease.perform(.stop) == .off)
+    #expect(fake.changes == [true, false])
+    #expect(!FileManager.default.fileExists(atPath: file.path))
+}
+
+@Test func automaticFollowsPolicyTransitionOnce() {
+    let fake = Fake()
+    fake.sleeps = false
+    let file = temporaryFile()
+    defer { try? FileManager.default.removeItem(at: file) }
+    var lease = LidLease(device: fake, journal: file, boot: "test")
+    #expect(lease.perform(.automatic) == .following)
+    fake.sleeps = true
+    for _ in 0..<30 { #expect(lease.perform(.automatic) == .requested) }
+    #expect(fake.connects == 1)
+    #expect(fake.changes == [true])
+    #expect(lease.perform(.stop) == .off)
+    #expect(fake.changes == [true, false])
+}
+
+@Test func staleYesDoesNotUndoAcceptedRequest() {
+    let fake = Fake()
+    fake.stale = true
+    let file = temporaryFile()
+    defer { try? FileManager.default.removeItem(at: file) }
+    var lease = LidLease(device: fake, journal: file, boot: "test")
+    #expect(lease.perform(.automatic) == .snapshotPending)
+    #expect(fake.changes == [true])
+    fake.restoreFails = true
+    #expect(lease.perform(.stop) == .restoreFailed)
+    #expect(lease.active)
+    fake.restoreFails = false
+    #expect(lease.perform(.stop) == .off)
+    #expect(fake.changes == [true, false])
+}
+
+@Test func rejectedRequestLeavesNoMarker() {
+    let fake = Fake()
+    fake.refused = true
+    let file = temporaryFile()
+    defer { try? FileManager.default.removeItem(at: file) }
+    var lease = LidLease(device: fake, journal: file, boot: "test")
+    #expect(lease.perform(.takeOver) == .rejected)
+    #expect(!lease.active)
+    #expect(!FileManager.default.fileExists(atPath: file.path))
+    #expect(lease.perform(.stop) == .off)
+    #expect(fake.changes.isEmpty)
+}
+
+@Test func physicalTrialDistinguishesSleepAndShortCloses() {
+    var trial = LidTrial()
+    func sample(_ time: Double, awake: Double? = nil) -> LidTrial.Sample {
+        .init(elapsed: time, awake: awake ?? time)
+    }
+    #expect(trial.update(closed: false, at: sample(0)) == nil)
+    #expect(trial.update(closed: true, at: sample(1)) == nil)
+    #expect(trial.update(closed: false, at: sample(4)) == .tooShort)
+    #expect(trial.update(closed: true, at: sample(6)) == nil)
+    #expect(trial.update(closed: true, at: sample(11)) == nil)
+    #expect(trial.update(closed: false, at: sample(17)) == .noSleepObserved(seconds: 11))
+    #expect(trial.update(closed: true, at: sample(25)) == nil)
+    trial.sleep()
+    #expect(trial.update(closed: false, at: sample(45)) == .slept)
+    #expect(trial.update(closed: true, at: sample(50)) == nil)
+    #expect(trial.update(closed: false, at: sample(80, awake: 60)) == .slept)
 }

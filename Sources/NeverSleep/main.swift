@@ -111,12 +111,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 snapshot(host.view, "mode-\(mode)")
             }
             model.mode = 0
-            model.toggle(.disk)
+            if !model.prefs.protections.contains(.disk) { model.toggle(.disk) }
             model.start(until: Date().addingTimeInterval(6))
             try? await Task.sleep(for: .seconds(1))
             print("running:", model.totals, "battery:", model.battery != nil, "health:", model.count ?? -1)
             snapshot(host.view, "active")
-            try? await Task.sleep(for: .seconds(6))
+            model.setLid(.automatic)
+            try? await Task.sleep(for: .milliseconds(500))
+            print("follow:", model.lidStatus == .following, "monitor:", model.trackingAvailable)
+            snapshot(host.view, "following")
+            model.setLid(.takeOver)
+            try? await Task.sleep(for: .milliseconds(500))
+            print("takeover:", model.lidStatus == .requested)
+            snapshot(host.view, "requested")
+            try? await Task.sleep(for: .seconds(5))
+            print("lid stopped:", model.lidStatus == .off && !model.lidBusy)
             print("expired:", model.session == nil, "totals:", model.totals)
             openSettings()
             try? await Task.sleep(for: .milliseconds(500))
@@ -143,7 +152,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     #endif
 }
 
-guard let lock = Storage.lock("instance.lock") else { exit(0) }
+#if DEBUG
+let instanceFile = CommandLine.arguments.contains("--check-ui") ? "ui-test.lock" : "instance.lock"
+#else
+let instanceFile = "instance.lock"
+#endif
+guard let lock = Storage.lock(instanceFile) else { exit(0) }
 signal(SIGPIPE, SIG_IGN)
 let app = NSApplication.shared
 let delegate = AppDelegate()

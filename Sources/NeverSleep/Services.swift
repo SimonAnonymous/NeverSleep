@@ -91,7 +91,7 @@ final class LidClient {
     private var initiated = false
     private var inFlight = 0
     private var timeout: Task<Void, Never>?
-    var onReply: ((UInt8) -> Void)?
+    var onReply: ((LidStatus) -> Void)?
 
     private func launch() throws {
         guard !initiated, let executable = Bundle.main.executableURL else { throw CocoaError(.executableNotLoadable) }
@@ -101,6 +101,9 @@ final class LidClient {
         let results = Pipe()
         task.executableURL = executable.deletingLastPathComponent().appendingPathComponent("LidGuard")
         task.arguments = ["--pipe"]
+        #if DEBUG
+        if CommandLine.arguments.contains("--check-ui") { task.arguments = ["--simulated-lid"] }
+        #endif
         task.standardInput = commands
         task.standardOutput = results
         try task.run()
@@ -111,37 +114,39 @@ final class LidClient {
             while let byte = try? reader.read(upToCount: 1)?.first {
                 await self?.receive(byte)
             }
-            await self?.receive(4)
+            await self?.receive(LidStatus.disconnected.rawValue)
         }
     }
 
-    func set(_ enabled: Bool) {
+    func send(_ command: LidCommand) {
         do {
             if child == nil { try launch() }
             guard let input else { throw CocoaError(.fileWriteUnknown) }
-            try input.write(contentsOf: Data([enabled ? 1 : 0]))
+            try input.write(contentsOf: Data([command.rawValue]))
             inFlight += 1
             timeout?.cancel()
             timeout = Task { [weak self] in
                 do { try await Task.sleep(for: .seconds(4)) } catch { return }
                 self?.finish()
-                self?.onReply?(4)
+                self?.onReply?(.disconnected)
             }
         } catch {
             finish()
-            onReply?(4)
+            onReply?(.disconnected)
         }
     }
 
     private func receive(_ reply: UInt8) {
-        if reply == 4 {
-            if input != nil { finish(); onReply?(4) }
+        guard input != nil else { return }
+        if reply == LidStatus.disconnected.rawValue {
+            finish()
+            onReply?(.disconnected)
             return
         }
         inFlight -= 1
         if inFlight == 0 {
             timeout?.cancel()
-            onReply?(reply)
+            onReply?(LidStatus(rawValue: reply) ?? .disconnected)
         }
     }
 

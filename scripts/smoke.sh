@@ -7,6 +7,7 @@ bin="$(swift build --show-bin-path)"
 bundle=.build/Preview.app
 mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources"
 cp Resources/Info.plist "$bundle/Contents/"
+plutil -replace CFBundleIdentifier -string io.github.SimonAnonymous.NeverSleep.UIPreview "$bundle/Contents/Info.plist"
 cp "$bin/NeverSleep" "$bin/LidGuard" "$bundle/Contents/MacOS/"
 codesign -s - --force "$bundle"
 ioclasscount RootDomainUserClient
@@ -29,5 +30,8 @@ grep -q 'status item: true popover: true' .build/ui.log
 grep -q 'running: (3, 0, 3)' .build/ui.log
 grep -q 'expired: true totals: (3, 3, 0)' .build/ui.log
 grep -q 'settings: true' .build/ui.log
+grep -q 'follow: true' .build/ui.log
+grep -q 'takeover: true' .build/ui.log
+grep -q 'lid stopped: true' .build/ui.log
 if pmset -g assertions | grep -F "pid $pid("; then exit 1; fi
 ioclasscount RootDomainUserClient
