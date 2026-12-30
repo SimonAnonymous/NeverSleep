@@ -13,7 +13,6 @@ final class Model: NSObject, ObservableObject {
     @Published private(set) var lidOn = false
     @Published private(set) var lidBusy = false
     @Published private(set) var login = SMAppService.mainApp.status
-    @Published var settingsTab = 0
     @Published var mode = 0
     @Published var minutes = 45
     @Published var end = Date().addingTimeInterval(3600)

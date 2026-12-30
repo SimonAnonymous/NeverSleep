@@ -22,67 +22,25 @@ func duration(_ minutes: Int) -> String {
     minutes % 60 == 0 ? "\(minutes / 60) 小时" : "\(minutes) 分钟"
 }
 
-extension Color {
-    static let sea = Color(nsColor: NSColor(name: nil) { appearance in
-        if appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua {
-            return NSColor(srgbRed: 0.36, green: 0.84, blue: 0.74, alpha: 1)
-        }
-        return NSColor(srgbRed: 0.02, green: 0.44, blue: 0.40, alpha: 1)
-    })
-}
-
-struct Tabs: View {
-    let titles: [String]
-    @Binding var selection: Int
-
-    var body: some View {
-        HStack(spacing: 0) {
-            ForEach(titles.indices, id: \.self) { i in
-                Button { selection = i } label: {
-                    Text(titles[i])
-                        .font(.system(size: 13, weight: selection == i ? .semibold : .regular))
-                        .foregroundStyle(selection == i ? Color.sea : .secondary)
-                        .frame(maxWidth: .infinity, minHeight: 36)
-                        .contentShape(Rectangle())
-                        .overlay(alignment: .bottom) {
-                            Rectangle().fill(selection == i ? Color.sea : Color.secondary.opacity(0.18))
-                                .frame(height: selection == i ? 2 : 1)
-                        }
-                }
-                .buttonStyle(.plain)
-                .accessibilityAddTraits(selection == i ? .isSelected : [])
-            }
-        }
-    }
-}
-
-struct SessionAction: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .font(.system(size: 13, weight: .semibold)).foregroundStyle(.white)
-            .frame(maxWidth: .infinity, minHeight: 36)
-            .background(Color(red: 0.025, green: 0.44, blue: 0.40), in: RoundedRectangle(cornerRadius: 8))
-            .opacity(configuration.isPressed ? 0.72 : 1)
-            .contentShape(Rectangle())
-    }
-}
-
 struct Panel: View {
     @ObservedObject var model: Model
     let settings: () -> Void
+    @Environment(\.colorScheme) private var scheme
     private let cn = Locale(identifier: "zh_Hans_CN")
+    private let glow = Color(red: 1, green: 0.75, blue: 0.29)
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 16) {
-                Text("NeverSleep").font(.system(size: 15, weight: .semibold, design: .rounded))
+        VStack(alignment: .leading, spacing: 15) {
+            HStack {
+                Text("NeverSleep").font(.headline)
                 Spacer()
                 Button(action: settings) { Image(systemName: "gearshape") }
                     .help("设置").keyboardShortcut(",")
                 Button { NSApp.terminate(nil) } label: { Image(systemName: "power") }
                     .help("退出").keyboardShortcut("q")
-            }.buttonStyle(.plain)
-            status.padding(.vertical, 4)
+            }
+            .buttonStyle(.plain)
+            hero
             if let old = model.suspended, !old.expired(at: Date()) {
                 HStack {
                     Text("上次会话意外中断")
@@ -91,32 +49,32 @@ struct Panel: View {
                     Button("继续") { model.start(until: old.deadline) }
                 }.controlSize(.small)
             }
-            if model.session == nil {
-                startControls
-            } else {
-                Button { model.stop() } label: { Label("结束会话", systemImage: "stop.fill") }
-                    .buttonStyle(SessionAction())
-            }
+            if model.session == nil { startControls }
             Divider()
             HStack {
-                Text("保持唤醒").font(.subheadline.weight(.medium)).foregroundStyle(.secondary)
+                Text("保持唤醒").font(.subheadline.weight(.medium))
                 Spacer()
                 if case .battery(let battery) = model.battery {
                     Label("\(battery.percent)%", systemImage: battery.pluggedIn ? "powerplug" : "battery.75")
                         .foregroundStyle(.secondary)
                 }
             }
-            ForEach(Kind.allCases, id: \.self) { kind in
-                Toggle(isOn: Binding(get: { model.prefs.protections.contains(kind) },
-                                     set: { _ in model.toggle(kind) })) {
-                    HStack(spacing: 10) {
-                        Image(systemName: kind.symbol).frame(width: 18).foregroundStyle(.secondary)
-                        Text(kind.name)
-                        Spacer()
+            HStack(spacing: 8) {
+                ForEach(Kind.allCases, id: \.self) { kind in
+                    let selected = model.prefs.protections.contains(kind)
+                    Button { model.toggle(kind) } label: {
+                        Label(kind.name, systemImage: kind.symbol)
+                            .font(.system(size: 12, weight: .medium))
+                            .frame(maxWidth: .infinity, minHeight: 32)
+                            .background(selected ? Color.accentColor.opacity(0.15) : Color.secondary.opacity(0.08),
+                                        in: RoundedRectangle(cornerRadius: 8))
+                            .foregroundStyle(selected ? (scheme == .dark ? Color.cyan : Color.accentColor) : Color.secondary)
+                            .contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
+                    .accessibilityValue(selected ? "开" : "关")
+                    .help(kind == .disk ? "请求磁盘保持运转，包括支持此功能的外置盘。" : "至少保留一项。显示器保持唤醒时，系统也会保持唤醒。")
                 }
-                .disabled(model.prefs.protections == [kind])
-                .help(kind == .disk ? "请求磁盘保持运转，包括支持此功能的外置盘。" : "至少保留一项。显示器保持唤醒时，系统也会保持唤醒。")
             }
             if model.session != nil || model.lidOn || model.lidBusy { lidControl }
             if model.battery == .unknown { note("电池读数不可用，低电量保护暂时失效。") }
@@ -129,23 +87,21 @@ struct Panel: View {
                     Button { model.message = nil } label: { Image(systemName: "xmark.circle") }.buttonStyle(.plain)
                 }
             }
+            if model.session != nil {
+                Button { model.stop() } label: {
+                    Label("结束会话", systemImage: "stop.fill").frame(maxWidth: .infinity)
+                }.buttonStyle(.borderedProminent).controlSize(.large)
+            }
         }
-        .toggleStyle(.switch).controlSize(.small).font(.system(size: 13)).tint(Color.sea)
-        .padding(20).frame(width: 336).fixedSize(horizontal: false, vertical: true)
+        .padding(18).frame(width: 352).fixedSize(horizontal: false, vertical: true)
         .environment(\.locale, cn)
     }
 
     private var lidControl: some View {
-        Toggle(isOn: Binding(get: { model.lidOn }, set: { enabled in
+        Toggle("合盖保持唤醒（实验性）", isOn: Binding(get: { model.lidOn }, set: { enabled in
             if enabled { model.confirmLid = true } else { model.setLid(false) }
-        })) {
-            HStack(spacing: 10) {
-                Image(systemName: "macbook.and.iphone").frame(width: 18).foregroundStyle(.secondary)
-                Text("合盖保持唤醒")
-                Text(model.lidBusy ? "处理中" : "实验性").font(.caption).foregroundStyle(.secondary)
-                Spacer()
-            }
-        }
+        }))
+        .toggleStyle(.switch).controlSize(.small)
         .disabled(model.lidBusy || (!model.lidOn && (model.crowded || model.count == nil)))
         .alert("本次会话允许合盖运行？", isPresented: $model.confirmLid) {
             Button("取消", role: .cancel) {}
@@ -160,48 +116,52 @@ struct Panel: View {
             .fixedSize(horizontal: false, vertical: true).foregroundStyle(.orange)
     }
 
-    private var status: some View {
-        HStack(spacing: 14) {
+    private var hero: some View {
+        HStack(spacing: 16) {
             ZStack {
-                Circle().stroke(Color.sea.opacity(0.2), lineWidth: 2.5)
+                Circle().stroke(.white.opacity(0.16), lineWidth: 3)
                 if let s = model.session {
                     let total = s.deadline?.timeIntervalSince(s.started) ?? 1
                     let left = s.deadline?.timeIntervalSinceNow ?? 1
                     Circle().trim(from: 0, to: max(0, min(1, left / total)))
-                        .stroke(Color.sea, style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
-                        .rotationEffect(.degrees(-90))
+                        .stroke(glow, style: StrokeStyle(lineWidth: 3, lineCap: .round)).rotationEffect(.degrees(-90))
                 }
                 Image(systemName: model.session == nil ? "moon.stars.fill" : "sun.max.fill")
-                    .font(.system(size: 22)).foregroundStyle(Color.sea)
-            }.frame(width: 52, height: 52)
-            VStack(alignment: .leading, spacing: 3) {
+                    .font(.system(size: 24)).foregroundStyle(model.session == nil ? Color.white : glow)
+            }.frame(width: 56, height: 56)
+            VStack(alignment: .leading, spacing: 4) {
                 if let session = model.session {
-                    Text(session.deadline == nil ? "保持唤醒中" : model.time)
-                        .font(.system(size: 24, weight: .semibold, design: .rounded)).monospacedDigit()
+                    Text(model.time).font(.system(size: 27, weight: .semibold, design: .rounded)).monospacedDigit()
                     if let date = session.deadline {
-                        Text("结束于 " + date.formatted(.dateTime.month().day().hour().minute().locale(cn)))
-                            .foregroundStyle(.secondary)
-                    } else { Text("直到手动结束").foregroundStyle(.secondary) }
+                        Text("结束于 " + date.formatted(.dateTime.year().month().day().hour().minute().locale(cn)))
+                    } else { Text("保持唤醒，直到手动结束") }
                 } else {
-                    Text("待机中").font(.system(size: 21, weight: .semibold))
-                    Text("遵循系统休眠设置").foregroundStyle(.secondary)
+                    Text("待机中").font(.title2.bold())
+                    Text("遵循系统休眠设置")
                 }
             }.font(.callout).lineLimit(1).minimumScaleFactor(0.75)
+            Spacer(minLength: 0)
         }
+        .padding(16).foregroundStyle(.white)
+        .background(LinearGradient(colors: [Color(red: 0.07, green: 0.12, blue: 0.23),
+                                           Color(red: 0.14, green: 0.25, blue: 0.43)],
+                                   startPoint: .topLeading, endPoint: .bottomTrailing),
+                    in: RoundedRectangle(cornerRadius: 15))
     }
 
     private var startControls: some View {
-        VStack(spacing: 13) {
-            Tabs(titles: ["快速开始", "定时", "指定时间"], selection: $model.mode)
+        VStack(spacing: 12) {
+            Picker("", selection: $model.mode) {
+                Text("快速开始").tag(0)
+                Text("定时").tag(1)
+                Text("指定时间").tag(2)
+            }.pickerStyle(.segmented).labelsHidden()
             if model.mode == 0, !model.prefs.presets.isEmpty {
                 LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: min(4, model.prefs.presets.count))) {
                     ForEach(model.prefs.presets, id: \.self) { n in
                         Button { model.start(until: Date().addingTimeInterval(Double(n) * 60)) } label: {
-                            Text(duration(n)).font(.system(size: 12, weight: .medium))
-                                .lineLimit(1).minimumScaleFactor(0.7).frame(maxWidth: .infinity, minHeight: 30)
-                                .background(Color.secondary.opacity(0.10), in: RoundedRectangle(cornerRadius: 6))
-                                .contentShape(Rectangle())
-                        }.buttonStyle(.plain)
+                            Text(duration(n)).lineLimit(1).minimumScaleFactor(0.7).frame(maxWidth: .infinity, minHeight: 22)
+                        }
                     }
                 }
             } else if model.mode == 1 {
@@ -225,8 +185,8 @@ struct Panel: View {
                     model.start(until: model.mode == 0 ? nil : date)
                 } label: {
                     Label(model.mode == 0 ? "无限期保持唤醒" : "开始保持唤醒",
-                          systemImage: model.mode == 0 ? "infinity" : "play.fill")
-                }.buttonStyle(SessionAction())
+                          systemImage: model.mode == 0 ? "infinity" : "play.fill").frame(maxWidth: .infinity)
+                }.buttonStyle(.borderedProminent).controlSize(.large)
             }
         }
     }

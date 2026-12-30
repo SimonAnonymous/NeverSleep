@@ -114,11 +114,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             openSettings()
             try? await Task.sleep(for: .milliseconds(500))
             if let view = settings?.contentView { snapshot(view, "settings") }
-            for tab in 1...2 {
-                model.settingsTab = tab
-                try? await Task.sleep(for: .milliseconds(220))
-                if let view = settings?.contentView { snapshot(view, "tab-\(tab)") }
-            }
             print("settings:", settings?.isVisible == true)
             NSApp.terminate(nil)
         }
