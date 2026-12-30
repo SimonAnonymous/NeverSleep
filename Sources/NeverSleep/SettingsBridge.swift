@@ -98,7 +98,6 @@ final class SettingsBridge {
         #if DEBUG
         if CommandLine.arguments.contains("--check-ui") {
             child.arguments?.append("--preview")
-            child.arguments?.append(NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? "--dark" : "--light")
         }
         #endif
         child.standardInput = commands
@@ -164,6 +163,7 @@ final class SettingsDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     private var form: SettingsView?
     private var authorization: Task<Void, Never>?
     private var wanted = false
+    private var requestInFlight = false
     private var preview: Bool {
         #if DEBUG
         return CommandLine.arguments.contains("--preview")
@@ -174,11 +174,6 @@ final class SettingsDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
 
     func applicationDidFinishLaunching(_ note: Notification) {
         NSApp.setActivationPolicy(.accessory)
-        #if DEBUG
-        if CommandLine.arguments.contains("--preview") {
-            NSApp.appearance = NSAppearance(named: CommandLine.arguments.contains("--dark") ? .darkAqua : .aqua)
-        }
-        #endif
         Task {
             do {
                 for try await line in FileHandle.standardInput.bytes.lines {
@@ -234,7 +229,8 @@ final class SettingsDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
                 @MainActor func hasDetails() -> Bool {
                     form.subviews.compactMap { $0 as? NSTextField }.contains { $0.stringValue == "RootDomainUserClient" }
                 }
-                guard !hasDetails(), button("查看合盖记录") != nil else { return }
+                guard !hasDetails(), button("查看合盖记录") != nil,
+                      form.effectiveAppearance.name == .darkAqua else { return }
                 snapshotView(scroll, "settings")
                 button("技术详情")?.performClick(nil)
                 guard hasDetails(), button("查看合盖记录") != nil else { return }
@@ -243,7 +239,8 @@ final class SettingsDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
                 guard !hasDetails() else { return }
                 button("查看合盖记录")?.performClick(nil)
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
-                    if let sheet = window.attachedSheet, let view = sheet.contentView as? HistoryView {
+                    if let sheet = window.attachedSheet, let view = sheet.contentView as? HistoryView,
+                       view.effectiveAppearance.name == .darkAqua {
                         snapshotView(view, "lid-history")
                         // Leave the sheet open for the parent-disconnect regression.
                         self?.send(.ready)
@@ -268,12 +265,16 @@ final class SettingsDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     private func edit(_ edit: SettingsEdit) {
         switch edit {
         case .notify(true):
-            guard authorization == nil else { return }
+            // A click during the initial status check must not be discarded.
+            guard !requestInFlight else { return }
+            authorization?.cancel()
+            authorization = nil
             wanted = true
             send(.requesting)
             checkPermission(request: true)
         case .notify(false), .menuReminder:
             wanted = false
+            requestInFlight = false
             authorization?.cancel()
             authorization = nil
             send(edit)
@@ -283,6 +284,7 @@ final class SettingsDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
 
     private func checkPermission(request: Bool) {
         guard authorization == nil else { return }
+        requestInFlight = request
         authorization = Task { [weak self] in
             guard let self else { return }
             let permission: NoticePermission
@@ -291,6 +293,7 @@ final class SettingsDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             else { permission = await Notices.permission() }
             guard !Task.isCancelled else { return }
             authorization = nil
+            requestInFlight = false
             if !request && permission == .unknown && wanted { return }
             send(.permission(permission, wanted))
             if permission == .allowed { wanted = false }

@@ -25,6 +25,28 @@ public struct Preferences: Codable, Equatable, Sendable {
         panelVisible || showMenuTime || (showDock && showDockTime)
     }
 
+    // macOS also prevents idle system sleep while it keeps the display on.
+    // Show that dependency without persisting an extra choice on the user's behalf.
+    public func visibleProtections(lidOn: Bool) -> Set<Kind> {
+        lidOn || protections.contains(.display) ? protections.union([.system]) : protections
+    }
+
+    public func canToggle(_ kind: Kind, lidOn: Bool) -> Bool {
+        if kind == .system && (lidOn || protections.contains(.display)) { return false }
+        return visibleProtections(lidOn: lidOn) != [kind]
+    }
+
+    public mutating func toggleProtection(_ kind: Kind, lidOn: Bool) {
+        guard canToggle(kind, lidOn: lidOn) else { return }
+        if protections.contains(kind) {
+            // A legacy display-only selection can turn off the screen option
+            // without leaving an empty session or disabling every control.
+            protections = protections.count == 1 ? [.system] : protections.subtracting([kind])
+        } else {
+            protections.insert(kind)
+        }
+    }
+
     public mutating func normalize() {
         if protections.isEmpty { protections = [.system] }
         threshold = min(95, max(5, threshold))

@@ -42,12 +42,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var lastActive: Bool?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        #if DEBUG
-        if CommandLine.arguments.contains("--check-ui") {
-            if CommandLine.arguments.contains("--light") { NSApp.appearance = NSAppearance(named: .aqua) }
-            if CommandLine.arguments.contains("--dark") { NSApp.appearance = NSAppearance(named: .darkAqua) }
-        }
-        #endif
         item.button?.target = self
         item.button?.action = #selector(togglePanel)
         item.button?.imagePosition = .imageLeading
@@ -112,6 +106,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         popover.contentViewController = host
         if #available(macOS 14.0, *) { popover.hasFullSizeContent = true }
         popover.behavior = .transient
+        #if DEBUG
+        // A click in another application should not dismiss the test fixture.
+        if CommandLine.arguments.contains("--check-ui") { popover.behavior = .applicationDefined }
+        #endif
         NSApp.activate(ignoringOtherApps: true)
         popover.appearance = NSApp.effectiveAppearance
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
@@ -305,6 +303,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             !view.subviews.contains { $0 is NSImageView }
     }
 
+    private func exerciseOptions(in panel: Panel) -> Bool {
+        let saved = model.prefs.protections
+        defer {
+            model.prefs.protections = saved
+            panel.refresh()
+        }
+        func row(_ kind: Kind) -> ActionSwitch? {
+            panel.subviews.flatMap { $0.subviews }.compactMap { $0 as? ActionSwitch }.first { $0.option == kind }
+        }
+        func click(_ kind: Kind) -> Bool {
+            guard let item = row(kind), item.isEnabled else { return false }
+            item.performClick(nil)
+            return true
+        }
+        let title = panel.subviews.compactMap { $0 as? NSTextField }.first { $0.stringValue == "NeverSleep · 别大睡了！" }
+        guard let title, title.intrinsicContentSize.width <= title.frame.width,
+              title.frame.maxX < 285, panel.effectiveAppearance.name == .darkAqua else { return false }
+        for kind in Kind.allCases {
+            guard let item = row(kind), !item.summary.isEmpty,
+                  item.accessibilityLabel() == kind.name,
+                  (item.summary as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 11.5)]).width <
+                      item.bounds.width - 100 else { return false }
+        }
+        guard row(.system)?.state == .on, row(.system)?.isEnabled == false,
+              row(.system)?.reason == "屏幕常亮时必选", click(.display),
+              row(.system)?.summary.contains("屏幕熄灭后") == true, row(.system)?.state == .on,
+              click(.disk), click(.system), model.prefs.protections == [.disk],
+              row(.disk)?.summary.contains("电脑仍可能自动休眠") == true else { return false }
+        snapshotView(panel, "disk-only")
+        guard click(.display), row(.system)?.state == .on, row(.system)?.isEnabled == false,
+              click(.display), row(.system)?.state == .off else { return false }
+        return model.session == nil && !model.prefs.notify && !model.requestingNotifications
+    }
+
     private func exerciseTimeEntry(in panel: Panel) -> Bool {
         func press(_ title: String) -> Bool {
             guard let control = panel.subviews.compactMap({ $0 as? CommandButton })
@@ -373,6 +405,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 return
             }
             snapshotView(panel, "idle")
+            print("clear options:", exerciseOptions(in: panel))
             print("status item:", item.isVisible, "popover:", popover.isShown, "size:", host.view.bounds)
             print("anchor follow:", await exerciseAnchor(popover, host: host))
             let size = panel.bounds.size
@@ -407,11 +440,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             try? await Task.sleep(for: .milliseconds(50))
             let elapsed = Date().timeIntervalSince(start)
             let direct = model.lidMode == .takeOver && model.lidStatus == .requested && toggle?.superview === panel
-            print("one click:", direct, "seconds:", elapsed, "layout:", fitsWindow())
-            snapshotView(panel, "requested")
+            let computer = panel.subviews.flatMap { $0.subviews }.compactMap { $0 as? ActionSwitch }
+                .first { $0.option == .system }
+            print("lid link:", computer?.reason == "合盖运行时必选" && computer?.state == .on && computer?.isEnabled == false)
             model.simulateLid(closed: true, onBattery: false)
             print("quick close:", elapsed < 1 && direct && model.history.lastSuccess != nil && model.history.closedAt != nil)
             model.simulateLid(closed: false, onBattery: false)
+            // The helper reply and AppKit's resize pass complete independently.
+            // Capture the rapid lid event first, then check the final window geometry.
+            for _ in 0..<30 where !fitsWindow() {
+                try? await Task.sleep(for: .milliseconds(20))
+            }
+            print("one click:", direct, "seconds:", elapsed, "layout:", fitsWindow())
+            if !fitsWindow() { print("safe area:", host.view.safeAreaRect, "panel:", panel.frame) }
+            snapshotView(panel, "requested")
             try? await Task.sleep(for: .seconds(2))
             print("renewed:", model.renewalCount > 0)
             try? await Task.sleep(for: .seconds(3))
@@ -474,8 +516,9 @@ func snapshotView(_ view: NSView, _ name: String) {
 #endif
 
 signal(SIGPIPE, SIG_IGN)
+let app = NSApplication.shared
+app.appearance = NSAppearance(named: .darkAqua)
 if CommandLine.arguments.contains("--settings-ui") {
-    let app = NSApplication.shared
     let settings = SettingsDelegate()
     app.delegate = settings
     app.run()
@@ -488,7 +531,6 @@ let instanceFile = CommandLine.arguments.contains("--check-ui") ? "ui-test.lock"
 let instanceFile = "instance.lock"
 #endif
 guard let lock = Storage.lock(instanceFile) else { exit(0) }
-let app = NSApplication.shared
 let delegate = AppDelegate()
 app.delegate = delegate
 app.run()

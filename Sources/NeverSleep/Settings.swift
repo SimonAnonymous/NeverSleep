@@ -64,7 +64,9 @@ final class SettingsView: Surface, NSTextFieldDelegate {
         let extra: CGFloat = model.prefs.showDock ? 1 : 0
         let approval: CGFloat = model.approval ? 1 : 0
         let fallback = model.access == .blocked || model.access == .unavailable || model.prefs.menuReminder == true
-        let more: CGFloat = fallback && !model.requesting ? 65 : 0
+        let firstRequest = model.access == .unknown && !model.prefs.notify && !fallback
+        let guide = model.requesting || firstRequest
+        let more: CGFloat = guide ? 22 : fallback ? 65 : 0
         var y = group("通用", 18, (4 + extra + approval)*34 + more)
         func option(_ text: String, value: Bool, action: @escaping (Bool) -> Void) {
             label(text, x: 30, y: y+8, width: 340)
@@ -73,7 +75,9 @@ final class SettingsView: Surface, NSTextFieldDelegate {
         }
         option("登录时启动", value: model.launchAtLogin) { [send] in send(.login($0)) }
         if approval == 1 {
-            put(CommandButton("在系统设置中允许登录项", style: .tile) { SMAppService.openSystemSettingsLoginItems() }, 31, y+2, 230, 28)
+            label("还需在「登录项」中允许 NeverSleep 启动", x: 30, y: y+6, width: 278, size: 12, color: Palette.muted)
+            put(CommandButton("打开登录项", style: .tile) { SMAppService.openSystemSettingsLoginItems() },
+                318, y+1, 115, 28)
             y += 34
         }
         label("开始和结束时通知", x: 30, y: y+8, width: 190)
@@ -87,11 +91,16 @@ final class SettingsView: Surface, NSTextFieldDelegate {
                 395, y+6, 39, 22)
         }
         y += 34
-        if more > 0 {
+        if guide {
+            let help = model.requesting ? "要接收提醒，请在系统提示中点「允许」。" :
+                "首次开启时，macOS 会询问是否允许通知。"
+            label(help, x: 30, y: y-2, width: 405, size: 12, color: Palette.muted)
+            y += more
+        } else if fallback {
             let menu = model.prefs.menuReminder == true
-            let text = menu ? "已改用菜单栏文字提醒。可用上方开关重新申请系统通知。" :
-                model.access == .blocked ? "系统未允许通知。请在系统设置中允许 NeverSleep 通知。" :
-                "系统未能完成授权。可重新开启，或改用菜单栏文字提醒。"
+            let text = menu ? "正在使用菜单栏文字提醒，无需通知权限。" :
+                model.access == .blocked ? "在「通知」中选择 NeverSleep，打开「允许通知」。" :
+                "暂时无法启用通知，可重试或改用菜单栏提醒。"
             _ = notice(text, x: 30, y: y, width: 405, color: Palette.muted)
             put(CommandButton("打开通知设置", style: .tile) {
                 if let url = URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension") {

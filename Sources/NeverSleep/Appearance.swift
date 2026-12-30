@@ -10,20 +10,15 @@ extension NSColor {
 }
 
 enum Palette {
-    private static func adaptive(_ light: UInt32, _ dark: UInt32) -> NSColor {
-        NSColor(name: nil) { appearance in
-            NSColor(rgb: appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? dark : light)
-        }
-    }
-    static let canvas = adaptive(0xF7F8FF, 0x101122)
-    static let foreground = adaptive(0x181C38, 0xF0F1FF)
-    static let muted = adaptive(0x555C78, 0xADB4D5)
-    static let accent = adaptive(0x5741CC, 0xB4ADFF)
-    static let border = adaptive(0xDBDFF1, 0x323552)
-    static let surface = adaptive(0xFFFFFF, 0x1B1E36)
-    static let selection = adaptive(0xEBE9FF, 0x2B2854)
-    static let selectedText = adaptive(0x4936BB, 0xCECAFF)
-    static let selectedSymbol = adaptive(0x5440C6, 0x83EAFF)
+    static let canvas = NSColor(rgb: 0x101122)
+    static let foreground = NSColor(rgb: 0xF0F1FF)
+    static let muted = NSColor(rgb: 0xADB4D5)
+    static let accent = NSColor(rgb: 0xB4ADFF)
+    static let border = NSColor(rgb: 0x323552)
+    static let surface = NSColor(rgb: 0x1B1E36)
+    static let selection = NSColor(rgb: 0x2B2854)
+    static let selectedText = NSColor(rgb: 0xCECAFF)
+    static let selectedSymbol = NSColor(rgb: 0x83EAFF)
     static let ice = NSColor(rgb: 0x80F2FF)
     static let lilac = NSColor(rgb: 0xCABFFF)
 }
@@ -56,7 +51,6 @@ final class CommandButton: NSButton {
     enum Style { case flat, tile, primary, segment }
     var style: Style = .flat
     var selected = false
-    var locked = false
     private var actionBlock: () -> Void = {}
 
     convenience init(_ title: String, symbol: String? = nil, style: Style = .flat,
@@ -113,11 +107,7 @@ final class CommandButton: NSButton {
         let size = text.size(withAttributes: attrs)
         let width: CGFloat = image == nil ? 0 : 17
         let gap: CGFloat = image != nil && !title.isEmpty ? 6 : 0
-        let x = floor((bounds.width - size.width - width - gap - (locked ? 14 : 0)) / 2)
-        if locked, let lock = NSImage(systemSymbolName: "lock.fill", accessibilityDescription: nil) {
-            drawSymbol(lock, tint: Palette.muted, in: NSRect(x: x + width + gap + size.width + 4,
-                                                           y: bounds.midY - 5, width: 10, height: 10))
-        }
+        let x = floor((bounds.width - size.width - width - gap) / 2)
         if let image {
             let tint: NSColor = style == .primary ? .white : selected ? Palette.selectedSymbol : Palette.muted
             drawSymbol(image, tint: tint, in: NSRect(x: x, y: bounds.midY - 8.5, width: 17, height: 17))
@@ -201,6 +191,9 @@ extension Surface {
 /// Show the confirmed state even when the popover isn't the key window.
 /// Changing focus must not make an active session look disabled.
 final class ActionSwitch: NSButton {
+    private(set) var option: Kind?
+    private(set) var summary = ""
+    private(set) var reason: String?
     private var confirmed = false
     private var handler: (Bool) -> Void = { _ in }
 
@@ -219,6 +212,42 @@ final class ActionSwitch: NSButton {
         setAccessibilityValue(NSNumber(value: on))
     }
 
+    func setOption(_ kind: Kind, summary: String, reason: String?) {
+        option = kind
+        self.summary = summary
+        self.reason = reason
+        image = NSImage(systemSymbolName: kind.symbol, accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: 15, weight: .medium))
+        var help = summary
+        if let reason { help += "。" + reason }
+        if kind == .disk { help += "。仅适用于支持此功能的硬盘，可能增加耗电。" }
+        toolTip = help
+        setAccessibilityLabel(kind.name)
+        setAccessibilityHelp(help)
+    }
+
+    private func drawOption(_ kind: Kind) {
+        if isHighlighted {
+            Palette.accent.withAlphaComponent(0.09).setFill()
+            NSBezierPath(roundedRect: bounds.insetBy(dx: 3, dy: 2), xRadius: 9, yRadius: 9).fill()
+        }
+        if let image {
+            drawSymbol(image, tint: confirmed ? Palette.selectedSymbol : Palette.muted,
+                       in: NSRect(x: 12, y: bounds.midY - 10, width: 20, height: 20))
+        }
+        let name = kind.name as NSString
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 13, weight: .medium), .foregroundColor: Palette.foreground
+        ]
+        name.draw(at: NSPoint(x: 42, y: 6), withAttributes: attrs)
+        if let reason {
+            (reason as NSString).draw(at: NSPoint(x: 50 + name.size(withAttributes: attrs).width, y: 8),
+                                      withAttributes: [.font: NSFont.systemFont(ofSize: 10.5), .foregroundColor: Palette.muted])
+        }
+        (summary as NSString).draw(at: NSPoint(x: 42, y: 25),
+                                   withAttributes: [.font: NSFont.systemFont(ofSize: 11.5), .foregroundColor: Palette.muted])
+    }
+
     func update(on: Bool, enabled: Bool) {
         confirmed = on
         state = on ? .on : .off
@@ -234,8 +263,10 @@ final class ActionSwitch: NSButton {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        let track = bounds.insetBy(dx: 1, dy: 1)
-        let color = confirmed ? NSColor(rgb: 0x6752DB) : Palette.muted.withAlphaComponent(0.46)
+        if let option { drawOption(option) }
+        let track = option == nil ? bounds.insetBy(dx: 1, dy: 1)
+            : NSRect(x: bounds.maxX - 47, y: bounds.midY - 10, width: 35, height: 20)
+        let color = confirmed ? NSColor(rgb: 0x6752DB, alpha: isEnabled ? 1 : 0.6) : Palette.muted.withAlphaComponent(0.46)
         color.setFill()
         NSBezierPath(roundedRect: track, xRadius: 10, yRadius: 10).fill()
         let size = track.height - 4
@@ -246,6 +277,7 @@ final class ActionSwitch: NSButton {
 }
 
 final class Aurora: Surface {
+    var diskOnly = false
     var session: Session? { didSet { needsDisplay = true } }
     var counter = "" { didSet { needsDisplay = true } }
     private var dateText = ""
@@ -323,7 +355,8 @@ final class Aurora: Surface {
             format.dateFormat = dateIsToday ? "'今天' HH:mm '结束'" : "M月d日 HH:mm '结束'"
             dateText = format.string(from: date)
         }
-        let subtitle = active ? (session?.deadline == nil ? "保持唤醒，直到手动结束" : dateText) : "电脑会按系统设置休眠"
+        let unlimited = diskOnly ? "只防止硬盘休眠，直到手动停止" : "保持唤醒，直到手动结束"
+        let subtitle = active ? (session?.deadline == nil ? unlimited : dateText) : "电脑会按系统设置休眠"
         (subtitle as NSString).draw(at: .init(x: 88, y: active ? 53 : 49),
                                     withAttributes: [.font: NSFont.systemFont(ofSize: 12), .foregroundColor: NSColor(rgb: 0xDBDFFD)])
     }

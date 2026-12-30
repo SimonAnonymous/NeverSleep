@@ -4,11 +4,22 @@ import WakeCore
 extension Kind {
     var name: String {
         switch self {
-        case .system: "系统"
-        case .display: "显示器"
-        case .disk: "磁盘"
+        case .system: "电脑保持运行"
+        case .display: "屏幕保持常亮"
+        case .disk: "防止硬盘休眠"
         }
     }
+    func summary(for visible: Set<Kind>) -> String {
+        switch self {
+        case .system:
+            return visible.contains(.display) ? "无人操作时，下载和导出也能继续" : "屏幕熄灭后，下载和导出也能继续"
+        case .display:
+            return "演示或阅读时，屏幕不会自动熄灭"
+        case .disk:
+            return visible == [.disk] ? "只开这一项，电脑仍可能自动休眠" : "录音或剪辑时，减少唤醒硬盘的等待"
+        }
+    }
+
     var symbol: String {
         switch self {
         case .system: "laptopcomputer"
@@ -128,14 +139,17 @@ final class Panel: SessionView {
         current = state
         // Keep the switch attached during in-flight requests, including failures.
         subviews.filter { $0 !== lidSwitch }.forEach { $0.removeFromSuperview() }
-        label("NeverSleep", x: 18, y: 16, width: 200, size: 15, weight: .bold)
+        label("NeverSleep · 别大睡了！", x: 18, y: 16, width: 256, size: 15, weight: .bold)
         put(CommandButton("", symbol: "gearshape", help: "设置", action: settings), 285, 13, 26, 26)
             .keyEquivalent = ","
         put(CommandButton("", symbol: "power", help: "退出") { NSApp.terminate(nil) }, 312, 13, 26, 26)
             .keyEquivalent = "q"
+        let diskOnly = model.prefs.visibleProtections(lidOn: model.lidSwitchOn) == [.disk]
+        aurora.diskOnly = diskOnly
         aurora.setAccessibilityElement(true)
         aurora.setAccessibilityRole(.staticText)
-        aurora.setAccessibilityLabel(model.session == nil ? "未开启" : model.session?.deadline == nil ? "保持唤醒，直到手动结束" : "剩余时间 " + model.time)
+        let unlimited = diskOnly ? "只防止硬盘休眠，直到手动停止" : "保持唤醒，直到手动结束"
+        aurora.setAccessibilityLabel(model.session == nil ? "未开启" : model.session?.deadline == nil ? unlimited : "剩余时间 " + model.time)
         aurora.session = model.session
         put(aurora, 18, 52, 316, 88)
         var y: CGFloat = 155
@@ -148,28 +162,14 @@ final class Panel: SessionView {
         if model.session == nil { addTimeControls(&y) }
         line(18, y, 316)
         y += 15
-        label("保持唤醒", x: 18, y: y, width: 120, size: 12, weight: .medium, color: Palette.muted)
+        label("运行选项", x: 18, y: y, width: 120, size: 12, weight: .medium, color: Palette.muted)
         if case .battery(let battery) = model.battery {
             let charge = label("剩余电量：\(battery.percent)%", x: 173, y: y, width: 161, size: 12, color: Palette.muted)
             charge.alignment = .right
             charge.toolTip = battery.pluggedIn ? "已接电" : "电池供电"
         }
-        y += 29
-        for (i, kind) in Kind.allCases.enumerated() {
-            let required = model.lidSwitchOn && kind == .system
-            let last = model.prefs.protections.count == 1 && model.prefs.protections.contains(kind)
-            let help = required ? "合盖运行需要系统保持唤醒，关闭开关后恢复原选择。" :
-                last ? "至少保留一项。先开启其他选项，再关闭这一项。" :
-                kind == .disk ? "防止支持的磁盘因空闲而停止运转。" :
-                kind == .display ? "保持屏幕常亮，同时让系统保持运行。" : "即使屏幕熄灭，电脑也继续运行。"
-            let tile = CommandButton(kind.name, symbol: kind.symbol, style: .tile, help: help) { [model] in model.toggle(kind) }
-            tile.selected = required || model.prefs.protections.contains(kind)
-            tile.locked = required || last
-            tile.isEnabled = !tile.locked
-            tile.setAccessibilityValue(tile.locked ? "已开启，" + help : (tile.selected ? "开" : "关"))
-            put(tile, 18 + CGFloat(i)*108, y, 100, 32)
-        }
-        y += 46
+        y += 25
+        addProtections(&y)
         if laptop || model.lidStatus.needsCleanup || model.lidBusy { addLid(&y) }
         else { lidSwitch.removeFromSuperview() }
         if model.battery == .unknown { addNote("暂时无法读取电量，低电量保护可能失效。", &y) }
@@ -181,7 +181,8 @@ final class Panel: SessionView {
         }
         if model.session == nil {
             let quick = model.mode == 0
-            put(CommandButton(quick ? "一直保持唤醒" : "开始保持唤醒", symbol: quick ? "infinity" : "play.fill",
+            let start = diskOnly ? (quick ? "持续防止硬盘休眠" : "开始防止硬盘休眠") : (quick ? "一直保持唤醒" : "开始保持唤醒")
+            put(CommandButton(start, symbol: quick ? "infinity" : "play.fill",
                               style: .primary) { [weak self] in self?.begin() }, 18, y, 316, 36)
             y += 50
         } else {
@@ -195,6 +196,37 @@ final class Panel: SessionView {
         let size = NSSize(width: 352, height: y + 4)
         setFrameSize(size)
         resized?(size)
+    }
+
+    private func addProtections(_ y: inout CGFloat) {
+        let visible = model.prefs.visibleProtections(lidOn: model.lidSwitchOn)
+        let group = Surface()
+        group.fill = Palette.surface
+        group.radius = 12
+        let height: CGFloat = 48
+        put(group, 18, y, 316, CGFloat(Kind.allCases.count) * height)
+        for (index, kind) in Kind.allCases.enumerated() {
+            let top = CGFloat(index) * height
+            let on = visible.contains(kind)
+            let summary = kind.summary(for: visible)
+            let row = ActionSwitch(kind.name, on) { [weak self] _ in
+                self?.model.toggle(kind)
+                self?.refresh()
+            }
+            row.isEnabled = model.prefs.canToggle(kind, lidOn: model.lidSwitchOn)
+            let reason: String?
+            if kind == .system && model.lidSwitchOn {
+                reason = "合盖运行时必选"
+            } else if kind == .system && visible.contains(.display) {
+                reason = "屏幕常亮时必选"
+            } else {
+                reason = row.isEnabled ? nil : "至少保留一项"
+            }
+            row.setOption(kind, summary: summary, reason: reason)
+            if index > 0 { group.line(42, top, 262) }
+            group.put(row, 0, top, 316, height)
+        }
+        y += group.frame.height + 14
     }
 
     private func addTimeControls(_ y: inout CGFloat) {

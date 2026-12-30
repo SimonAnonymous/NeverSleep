@@ -315,10 +315,7 @@ final class Model: NSObject, ObservableObject {
     }
 
     func toggle(_ kind: Kind) {
-        if prefs.protections.contains(kind) {
-            guard prefs.protections.count > 1 else { return }
-            prefs.protections.remove(kind)
-        } else { prefs.protections.insert(kind) }
+        prefs.toggleProtection(kind, lidOn: lidSwitchOn)
     }
 
     func start(until: Date?) {
