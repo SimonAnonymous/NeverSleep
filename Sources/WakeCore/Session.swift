@@ -15,6 +15,8 @@ public struct Preferences: Codable, Equatable, Sendable {
     public var showDockTime = true
     public var notify = false
     public var menuReminder: Bool?
+    public var preferSystemLid: Bool?
+    public var lidCommand: LidCommand { preferSystemLid == true ? .automatic : .takeOver }
     public var presets = [15, 30, 60, 120]
 
     public init() {}

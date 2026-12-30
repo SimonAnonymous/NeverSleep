@@ -40,7 +40,30 @@ final class Model: NSObject, ObservableObject {
         !crowded && count != nil && session != nil && !lidBusy &&
             (lidStatus != .disconnected || lid.retryAvailable)
     }
+    @Published private(set) var lidForNextSession = false
     @Published private(set) var lidBusy = false
+    private var pendingLidOn = false
+    var lidSwitchOn: Bool {
+        if lidBusy { return pendingLidOn }
+        return lidOn || lidForNextSession || lidStatus == .restoreFailed
+    }
+
+    var canChooseLid: Bool {
+        guard !lidBusy, lidStatus != .restoreFailed else { return false }
+        if lidOn || lidForNextSession { return true }
+        return !crowded && count != nil && (lidStatus != .disconnected || lid.retryAvailable)
+    }
+
+    // A preselection lives only until the next start. It never changes the
+    // computer's lid policy while idle or survives quitting the app.
+    func chooseLid(_ on: Bool) {
+        guard canChooseLid else { return }
+        if session == nil {
+            lidForNextSession = on
+        } else if on != lidOn {
+            setLid(on ? prefs.lidCommand : .stop)
+        }
+    }
     @Published private(set) var login = SMAppService.mainApp.status
     @Published var mode = 0
     @Published var minutes = 45
@@ -192,12 +215,12 @@ final class Model: NSObject, ObservableObject {
             guard LidMode(command) != nil, lidAllowed, lidStatus != .restoreFailed,
                   session?.expired(at: Date()) == false else { return }
             if lidStatus == .disconnected && !lid.prepareManualRetry() {
-                lidWarning = "原合盖助手尚未退出，请保持开盖，稍后重新选择模式。"
+                lidWarning = "合盖功能正在恢复，请保持开盖，稍后再试。"
                 return
             }
             trackingAvailable = lidMonitor.start()
             guard trackingAvailable else {
-                lidWarning = "无法监听合盖状态，未开启合盖保护。请重新打开应用。"
+                lidWarning = "无法识别开合盖状态，请保持开盖并重启应用。"
                 history.record("无法监听合盖状态")
                 return
             }
@@ -212,10 +235,11 @@ final class Model: NSObject, ObservableObject {
         }
         policyCheckPending = false
         pendingCause = rechecking ? .policy : nil
-        let action = rechecking ? "复核自动跟随策略" :
-            command == .stop ? "请求撤销" : command == .takeOver ? "选择主动接管" : "选择自动跟随"
+        let action = rechecking ? "重新检查系统设置" :
+            command == .stop ? "请求撤销" : command == .takeOver ? "开启合盖运行" : "优先沿用系统设置"
         history.record(action + " · " + requestContext)
         pendingBatteryRenewal = false
+        pendingLidOn = command != .stop
         lidBusy = true
         lidWarning = nil
         requestTime = Date()
@@ -256,15 +280,15 @@ final class Model: NSObject, ObservableObject {
         }
         switch status {
         case .off, .requested, .following, .snapshotPending: lidWarning = nil
-        case .unavailable: lidWarning = "未读到合盖状态。请在带内置显示屏的 Mac 上开盖后重试。"
-        case .changed: lidWarning = "合盖策略刚刚变化，请重新开启。"
-        case .rejected: lidWarning = "系统未接受本次合盖请求。请检查电源管理连接数，或重开应用。"
-        case .renewalFailed: lidWarning = "重新提交合盖请求失败，本次接管已撤销，请保持开盖。"
+        case .unavailable: lidWarning = "无法读取合盖状态，请开盖后重试。"
+        case .changed: lidWarning = "系统设置已变化，请重新打开合盖开关。"
+        case .rejected: lidWarning = "合盖运行未开启，请保持开盖并重试。"
+        case .renewalFailed: lidWarning = "合盖运行已中断，请保持开盖并重新开启。"
         case .disconnected:
             lidWarning = lid.retryAvailable
-                ? "合盖助手已断开，请保持开盖。重新选择模式可重试一次。"
-                : "合盖助手无响应，请保持开盖并重开应用检查恢复情况。"
-        case .restoreFailed: lidWarning = "无法确认是否已撤销本次合盖请求，请保持开盖并重试。"
+                ? "合盖运行已中断，请保持开盖，再打开一次开关。"
+                : "合盖运行不可用，请保持开盖并重启应用。"
+        case .restoreFailed: lidWarning = "未能关闭合盖运行，请保持开盖并重试。"
         }
         if let lidWarning { NSLog("%@", lidWarning) }
         if lidOn && (session == nil || crowded || count == nil) { setLid(.stop); return }
@@ -332,6 +356,11 @@ final class Model: NSObject, ObservableObject {
         }
         healthTimer = timer(300, #selector(refreshHealth), tolerance: 15)
         tick()
+        if lidForNextSession {
+            lidForNextSession = false
+            if lidAllowed { setLid(prefs.lidCommand) }
+            else { lidWarning = "合盖运行未开启，请保持开盖并重试。" }
+        }
         if !resuming { remind("已开始保持唤醒") }
     }
 
@@ -417,6 +446,7 @@ final class Model: NSObject, ObservableObject {
 
     func stop(reason: String? = nil, quitting: Bool = false) {
         let wasRunning = session != nil
+        lidForNextSession = false
         for timer in [uiTimer, deadlineTimer, healthTimer] { timer?.invalidate() }
         uiTimer = nil
         deadlineTimer = nil

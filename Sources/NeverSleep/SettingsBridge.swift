@@ -37,6 +37,7 @@ enum SettingsEdit: Codable {
     case login(Bool), notify(Bool), menuTime(Bool), dock(Bool), dockTime(Bool)
     case requesting, permission(NoticePermission, Bool), menuReminder(Bool), previewReminder
     case lowBattery(Bool), threshold(Int), add(Int), remove(Int), refresh, activated, ready
+    case preferSystemLid(Bool)
 
     @MainActor func apply(to model: Model) {
         switch self {
@@ -50,6 +51,7 @@ enum SettingsEdit: Codable {
         case .dock(let v): model.prefs.showDock = v
         case .dockTime(let v): model.prefs.showDockTime = v
         case .lowBattery(let v): model.prefs.lowBattery = v
+        case .preferSystemLid(let v): model.prefs.preferSystemLid = v ? true : nil
         case .threshold(let v): if (5...95).contains(v) { model.prefs.threshold = v }
         case .add(let v):
             guard (1...10080).contains(v), model.prefs.presets.count < 8, !model.prefs.presets.contains(v) else { return }
@@ -207,7 +209,7 @@ final class SettingsDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         if let form { form.update(snapshot); return }
         let form = SettingsView(snapshot: snapshot) { [weak self] in self?.edit($0) }
         self.form = form
-        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 465, height: 620))
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 465, height: min(form.frame.height, 620)))
         scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true
         scroll.backgroundColor = Palette.canvas
@@ -215,7 +217,7 @@ final class SettingsDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         let window = NSWindow(contentRect: scroll.frame, styleMask: [.titled, .closable, .miniaturizable],
                               backing: .buffered, defer: true)
         window.contentView = scroll
-        window.initialFirstResponder = form.subviews.first { $0 is NSSwitch }
+        window.initialFirstResponder = form.subviews.first { $0 is ActionSwitch }
         window.title = "NeverSleep 设置"
         window.isReleasedWhenClosed = false
         window.delegate = self
@@ -226,9 +228,20 @@ final class SettingsDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         #if DEBUG
         if CommandLine.arguments.contains("--preview") {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { [weak self] in
+                @MainActor func button(_ title: String) -> CommandButton? {
+                    form.subviews.compactMap { $0 as? CommandButton }.first { $0.title == title }
+                }
+                @MainActor func hasDetails() -> Bool {
+                    form.subviews.compactMap { $0 as? NSTextField }.contains { $0.stringValue == "RootDomainUserClient" }
+                }
+                guard !hasDetails(), button("查看合盖记录") != nil else { return }
                 snapshotView(scroll, "settings")
-                form.subviews.compactMap { $0 as? CommandButton }
-                    .first { $0.title == "查看合盖记录" }?.performClick(nil)
+                button("技术详情")?.performClick(nil)
+                guard hasDetails(), button("查看合盖记录") != nil else { return }
+                snapshotView(form, "settings-advanced")
+                button("技术详情")?.performClick(nil)
+                guard !hasDetails() else { return }
+                button("查看合盖记录")?.performClick(nil)
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
                     if let sheet = window.attachedSheet, let view = sheet.contentView as? HistoryView {
                         snapshotView(view, "lid-history")

@@ -1,6 +1,28 @@
 import AppKit
 import WakeCore
 
+private final class PanelCanvas: Surface {
+    let panel: Panel
+    init(_ panel: Panel) {
+        self.panel = panel
+        super.init(frame: NSRect(origin: .zero, size: panel.frame.size))
+        addSubview(panel)
+    }
+    required init?(coder: NSCoder) { nil }
+
+    override func layout() {
+        super.layout()
+        // In a full-size popover the initial frame can still have the old
+        // content dimensions. Fill the actual window, including its arrow.
+        if #available(macOS 14, *), let frameView = superview, window != nil,
+           frameView.bounds.width >= panel.frame.width, frame != frameView.bounds {
+            frame = frameView.bounds
+        }
+        let origin = safeAreaRect.origin
+        if panel.frame.origin != origin { panel.setFrameOrigin(origin) }
+    }
+}
+
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -77,15 +99,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         popover.animates = false
         let panel = Panel(model: model, settings: { [weak self] in self?.openSettings() })
         let host = NSViewController()
-        host.view = panel
+        let canvas = PanelCanvas(panel)
+        host.view = canvas
         host.preferredContentSize = panel.frame.size
-        panel.resized = { [weak popover, weak host] size in
+        panel.resized = { [weak popover, weak host, weak canvas] size in
             // AppKit uses the controller's preferred size on later layout passes.
-            // Updating only the popover can clip the mode chooser or the end button.
+            // Size the canvas with the panel, leaving insets to AppKit.
+            canvas?.needsLayout = true
             if host?.preferredContentSize != size { host?.preferredContentSize = size }
             if popover?.contentSize != size { popover?.contentSize = size }
         }
         popover.contentViewController = host
+        if #available(macOS 14.0, *) { popover.hasFullSizeContent = true }
         popover.behavior = .transient
         NSApp.activate(ignoringOtherApps: true)
         popover.appearance = NSApp.effectiveAppearance
@@ -144,71 +169,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
     }
 
-    /// Exercise AppKit controls and the real pipe against the simulated lid device.
+    /// Use actual button actions and the simulated helper's pipe. The same
+    /// switch must stay attached through pending, success, and stop states.
     private func exerciseSwitches(in view: NSView) async -> Bool {
-        func button(_ title: String) -> CommandButton? {
-            view.subviews.compactMap { $0 as? CommandButton }.first { $0.title == title }
-        }
-        func press(_ title: String) -> Bool {
-            guard let item = button(title), item.isEnabled else { return false }
-            item.performClick(nil)
-            return true
+        guard let toggle = view.subviews.compactMap({ $0 as? ActionSwitch }).first else { return false }
+        let original = model.prefs.preferSystemLid
+        defer { model.stop(); model.prefs.preferSystemLid = original }
+        func stable(_ on: Bool) -> Bool {
+            toggle.superview === view && toggle.isEnabled && toggle.state == (on ? .on : .off)
+            && !view.subviews.compactMap { $0 as? CommandButton }.contains { ["切换模式", "主动接管", "自动跟随", "取消"].contains($0.title) }
         }
         func waitFor(_ mode: LidMode?) async -> Bool {
-            for _ in 0..<60 {
-                try? await Task.sleep(for: .milliseconds(20))
-                if !model.lidBusy && model.lidMode == mode && model.lidOn == (mode != nil) {
-                    return mode == nil || button("切换模式") != nil
-                }
+            for _ in 0..<80 {
+                try? await Task.sleep(for: .milliseconds(15))
+                if !model.lidBusy && model.lidMode == mode && model.lidOn == (mode != nil) && stable(mode != nil) { return true }
             }
             return false
         }
-        func choices(_ current: LidMode?) -> Bool {
-            let controls = ["主动接管", "自动跟随", "取消"].compactMap(button)
-            guard controls.count == 3, controls.allSatisfy({ $0.isEnabled }) else { return false }
-            let values = controls.map { $0.accessibilityValue() as? String }
-            return values[0] == (current == .takeOver ? "当前模式" : "可选择")
-                && values[1] == (current == .automatic ? "当前模式" : "可选择")
-                && controls[0].frame.maxX < controls[1].frame.minX
-                && controls[1].frame.maxX < controls[2].frame.minX
-        }
-        func toggle() -> Bool {
-            guard let item = view.subviews.compactMap({ $0 as? LidSwitch }).first, item.isEnabled else { return false }
-            item.performClick(nil)
-            return true
-        }
-
-        model.start(until: nil)
-        defer { model.stop() }
+        guard stable(false) else { return false }
+        toggle.performClick(nil)
+        guard model.lidForNextSession, model.session == nil, !model.lidOn, stable(true) else { return false }
+        guard let preset = view.subviews.compactMap({ $0 as? CommandButton }).first(where: { $0.title == "15 分钟" }) else { return false }
+        preset.performClick(nil)
+        guard model.lidSwitchOn, model.lidBusy, await waitFor(.takeOver), !model.lidForNextSession else { return false }
         let session = model.session
-        try? await Task.sleep(for: .milliseconds(100))
-        guard toggle(), choices(nil), press("取消"), !model.lidOn, !model.lidBusy,
-              toggle(), press("自动跟随"), await waitFor(.automatic) else { return false }
-        for index in 0..<8 {
-            guard press("切换模式"), choices(.automatic) else { return false }
-            if index == 0 {
-                snapshotView(view, "switch-following")
-                guard press("取消"), model.lidMode == .automatic, !model.lidBusy,
-                      press("切换模式"), press("自动跟随"), !model.lidBusy,
-                      press("切换模式"), choices(.automatic) else { return false }
-            }
-            guard let takeover = button("主动接管") else { return false }
-            takeover.performClick(nil)
-            // Repeat a queued click on the old control before the helper replies.
-            takeover.performClick(nil)
-            guard await waitFor(.takeOver), press("切换模式"), choices(.takeOver) else { return false }
-            if index == 0 {
-                snapshotView(view, "switch-takeover")
-                guard press("取消"), model.lidMode == .takeOver, !model.lidBusy,
-                      press("切换模式"), press("主动接管"), !model.lidBusy,
-                      press("切换模式"), choices(.takeOver) else { return false }
-            }
-            guard press("自动跟随"), await waitFor(.automatic), model.lidStatus == .following,
+        for i in 0..<8 {
+            toggle.performClick(nil)
+            guard toggle.superview === view, await waitFor(nil) else { return false }
+            model.prefs.preferSystemLid = i.isMultiple(of: 2) ? true : nil
+            toggle.performClick(nil)
+            guard toggle.superview === view, await waitFor(i.isMultiple(of: 2) ? .automatic : .takeOver),
                   model.session == session, model.totals.2 == 3 else { return false }
         }
-        guard toggle(), await waitFor(nil), toggle(), choices(nil), press("主动接管") else { return false }
+        toggle.performClick(nil)
+        guard await waitFor(nil) else { return false }
+        toggle.performClick(nil)
         model.stop()
-        return await waitFor(nil) && model.session == nil && model.totals.2 == 0
+        return await waitFor(nil) && model.session == nil && model.totals.2 == 0 && !model.lidForNextSession
     }
 
     /// Deliver a policy change synchronously before the previous reply can be read.
@@ -221,7 +218,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         model.simulatePolicy(true)
         for _ in 0..<100 where model.lidBusy { try? await Task.sleep(for: .milliseconds(15)) }
         func rechecks() -> Int {
-            model.history.events.filter { $0.text.contains("复核自动跟随策略") }.count
+            model.history.events.filter { $0.text.contains("重新检查系统设置") }.count
         }
         guard model.lidStatus == .following, rechecks() == 1 else { return false }
         for _ in 0..<100 { model.simulatePolicy(true) }
@@ -308,49 +305,120 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             !view.subviews.contains { $0 is NSImageView }
     }
 
+    private func exerciseTimeEntry(in panel: Panel) -> Bool {
+        func press(_ title: String) -> Bool {
+            guard let control = panel.subviews.compactMap({ $0 as? CommandButton })
+                    .first(where: { $0.title == title || $0.toolTip == title }) else { return false }
+            control.performClick(nil)
+            return true
+        }
+        defer {
+            model.stop()
+            model.mode = 0
+            panel.refresh()
+        }
+        guard press("自定时长"),
+              let field = panel.subviews.compactMap({ $0 as? NSTextField }).first(where: { $0.isEditable }) else { return false }
+        field.stringValue = "0"
+        guard press("开始保持唤醒"), model.session == nil, model.message != nil else { return false }
+        field.stringValue = "89"
+        guard press("增加 1 分钟"), field.integerValue == 90, press("开始保持唤醒"),
+              let duration = model.session, let end = duration.deadline,
+              abs(end.timeIntervalSince(duration.started) - 5400) < 1 else { return false }
+        model.stop()
+        panel.refresh()
+        guard press("结束时间") else { return false }
+        let fields = panel.subviews.compactMap { $0 as? NSDatePicker }
+        guard let date = fields.first(where: { $0.datePickerElements == [.yearMonthDay] }),
+              let time = fields.first(where: { $0.datePickerElements == [.hourMinute] }) else { return false }
+        date.dateValue = Date().addingTimeInterval(-86400)
+        guard press("开始保持唤醒"), model.session == nil, model.message != nil else { return false }
+        let target = Calendar.current.date(bySettingHour: 14, minute: 35, second: 0,
+            of: Calendar.current.date(byAdding: .day, value: 1, to: Date())!)!
+        date.dateValue = target
+        time.dateValue = target
+        guard press("开始保持唤醒") else { return false }
+        return model.session?.deadline == target
+    }
+
+    private func previewPanel(_ panel: Panel, host: NSViewController) async {
+        for name in ["idle", "duration", "until", "active", "lid"] {
+            switch name {
+            case "duration": model.mode = 1
+            case "until": model.mode = 2
+            case "active": model.start(until: nil)
+            case "lid": model.chooseLid(true)
+            default: break
+            }
+            try? await Task.sleep(for: .milliseconds(300))
+            guard let window = host.view.window else { break }
+            print(name, "window", window.frame, "canvas", host.view.bounds, "safe", host.view.safeAreaRect, "panel", panel.frame)
+            snapshotView(panel, name)
+            try? Data("\(name) \(window.windowNumber)".utf8).write(to: URL(fileURLWithPath: ".build/ux/preview"), options: .atomic)
+            try? await Task.sleep(for: .seconds(1.8))
+        }
+        model.stop()
+    }
+
     private func checkUI() {
         Task {
             try? await Task.sleep(for: .seconds(1))
             togglePanel()
             try? await Task.sleep(for: .milliseconds(500))
             guard let popover, let host = popover.contentViewController else { NSApp.terminate(nil); return }
-            snapshotView(host.view, "idle")
+            guard let panel = (host.view as? PanelCanvas)?.panel else { NSApp.terminate(nil); return }
+            if CommandLine.arguments.contains("--panel-preview") {
+                await previewPanel(panel, host: host)
+                NSApp.terminate(nil)
+                return
+            }
+            snapshotView(panel, "idle")
             print("status item:", item.isVisible, "popover:", popover.isShown, "size:", host.view.bounds)
             print("anchor follow:", await exerciseAnchor(popover, host: host))
-            for mode in 1...2 {
-                model.mode = mode
-                try? await Task.sleep(for: .milliseconds(220))
-                snapshotView(host.view, "mode-\(mode)")
+            let size = panel.bounds.size
+            @MainActor func fitsWindow() -> Bool {
+                guard let container = panel.superview else { return false }
+                return container.safeAreaRect.contains(panel.frame) &&
+                    panel.subviews.allSatisfy { panel.bounds.contains($0.frame) }
             }
+            var consistent = fitsWindow()
+            model.end = Date().addingTimeInterval(-120)
+            for mode in 1...2 {
+                let title = mode == 1 ? "自定时长" : "结束时间"
+                panel.subviews.compactMap { $0 as? CommandButton }.first { $0.title == title }?.performClick(nil)
+                try? await Task.sleep(for: .milliseconds(220))
+                consistent = consistent && model.mode == mode && panel.frame.size == size && fitsWindow()
+                snapshotView(panel, "mode-\(mode)")
+            }
+            print("stable tabs:", consistent, "fresh deadline:", model.end > Date())
             model.mode = 0
             if !model.prefs.protections.contains(.disk) { model.toggle(.disk) }
             model.start(until: Date().addingTimeInterval(6))
             try? await Task.sleep(for: .seconds(1))
             print("running:", model.totals, "battery:", model.battery != nil, "health:", model.count ?? -1)
-            snapshotView(host.view, "active")
-            print("charge label:", checkChargeLabel(host.view))
+            snapshotView(panel, "active")
+            print("charge label:", checkChargeLabel(panel))
             model.authorizationResult(.unavailable, requested: true)
             print("notification isolated:", !model.prefs.notify && model.message == nil && model.lidWarning == nil)
-            let toggle = host.view.subviews.compactMap { $0 as? LidSwitch }.first
+            let toggle = panel.subviews.compactMap { $0 as? ActionSwitch }.first
+            let start = Date()
             toggle?.performClick(nil)
-            try? await Task.sleep(for: .milliseconds(120))
-            snapshotView(host.view, "choose-lid")
-            print("lid choice:", host.view.subviews.contains { ($0 as? CommandButton)?.title == "主动接管" })
-            host.view.subviews.compactMap { $0 as? CommandButton }.first { $0.title == "自动跟随" }?.performClick(nil)
-            try? await Task.sleep(for: .milliseconds(500))
-            print("follow:", model.lidStatus == .following, "monitor:", model.trackingAvailable)
-            snapshotView(host.view, "following")
-            host.view.subviews.compactMap { $0 as? CommandButton }.first { $0.title == "切换模式" }?.performClick(nil)
-            host.view.subviews.compactMap { $0 as? CommandButton }.first { $0.title == "主动接管" }?.performClick(nil)
-            try? await Task.sleep(for: .milliseconds(500))
-            print("takeover:", model.lidStatus == .requested)
-            snapshotView(host.view, "requested")
+            for _ in 0..<60 where model.lidBusy { try? await Task.sleep(for: .milliseconds(10)) }
+            try? await Task.sleep(for: .milliseconds(50))
+            let elapsed = Date().timeIntervalSince(start)
+            let direct = model.lidMode == .takeOver && model.lidStatus == .requested && toggle?.superview === panel
+            print("one click:", direct, "seconds:", elapsed, "layout:", fitsWindow())
+            snapshotView(panel, "requested")
+            model.simulateLid(closed: true, onBattery: false)
+            print("quick close:", elapsed < 1 && direct && model.history.lastSuccess != nil && model.history.closedAt != nil)
+            model.simulateLid(closed: false, onBattery: false)
             try? await Task.sleep(for: .seconds(2))
             print("renewed:", model.renewalCount > 0)
             try? await Task.sleep(for: .seconds(3))
             print("lid stopped:", model.lidStatus == .off && !model.lidBusy)
             print("expired:", model.session == nil, "totals:", model.totals)
-            let switched = await exerciseSwitches(in: host.view)
+            print("time entry:", exerciseTimeEntry(in: panel))
+            let switched = await exerciseSwitches(in: panel)
             print("switch loop:", switched)
             let replay = await exercisePolicyReplay()
             print("policy replay:", replay)

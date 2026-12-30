@@ -415,6 +415,18 @@ private func temporaryFile() -> URL {
     #expect(saved == prefs)
 }
 
+@Test func lidChoiceIsExplicitAndCompatibleWithOlderPreferences() throws {
+    var prefs = Preferences()
+    let data = try JSONEncoder().encode(prefs)
+    #expect(!String(decoding: data, as: UTF8.self).contains("preferSystemLid"))
+    let previous = try JSONDecoder().decode(Preferences.self, from: data)
+    #expect(previous.lidCommand == .takeOver)
+    prefs.preferSystemLid = true
+    let restored = try JSONDecoder().decode(Preferences.self, from: JSONEncoder().encode(prefs))
+    #expect(restored.lidCommand == .automatic)
+    #expect(restored.threshold == previous.threshold && restored.lowBattery)
+}
+
 @Test func switchingFromTakeoverReleasesBeforeFollowing() {
     let fake = Fake()
     fake.sleeps = false

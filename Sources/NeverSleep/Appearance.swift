@@ -42,10 +42,21 @@ class Surface: NSView {
     }
 }
 
+final class InputSurface: Surface {
+    override func draw(_ dirtyRect: NSRect) {
+        let box = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 9, yRadius: 9)
+        Palette.surface.setFill()
+        box.fill()
+        Palette.border.setStroke()
+        box.stroke()
+    }
+}
+
 final class CommandButton: NSButton {
-    enum Style { case flat, tile, primary }
+    enum Style { case flat, tile, primary, segment }
     var style: Style = .flat
     var selected = false
+    var locked = false
     private var actionBlock: () -> Void = {}
 
     convenience init(_ title: String, symbol: String? = nil, style: Style = .flat,
@@ -81,20 +92,32 @@ final class CommandButton: NSButton {
             shape.fill()
             (selected ? Palette.accent.withAlphaComponent(0.45) : Palette.border).setStroke()
             shape.stroke()
+        case .segment:
+            if selected {
+                Palette.selection.setFill()
+                shape.fill()
+                Palette.accent.withAlphaComponent(0.42).setStroke()
+                shape.stroke()
+            }
         case .flat: break
         }
         if isHighlighted {
             NSColor.labelColor.withAlphaComponent(0.12).setFill()
             shape.fill()
         }
-        let ink: NSColor = style == .primary ? .white : selected ? Palette.selectedText : Palette.foreground
+        let ink: NSColor = style == .primary ? .white : selected ? Palette.selectedText :
+            style == .segment ? Palette.muted : Palette.foreground
         let attrs: [NSAttributedString.Key: Any] = [.font: font ?? NSFont.systemFont(ofSize: 12),
                                                       .foregroundColor: isEnabled || selected ? ink : Palette.muted]
         let text = title as NSString
         let size = text.size(withAttributes: attrs)
         let width: CGFloat = image == nil ? 0 : 17
         let gap: CGFloat = image != nil && !title.isEmpty ? 6 : 0
-        let x = floor((bounds.width - size.width - width - gap) / 2)
+        let x = floor((bounds.width - size.width - width - gap - (locked ? 14 : 0)) / 2)
+        if locked, let lock = NSImage(systemSymbolName: "lock.fill", accessibilityDescription: nil) {
+            drawSymbol(lock, tint: Palette.muted, in: NSRect(x: x + width + gap + size.width + 4,
+                                                           y: bounds.midY - 5, width: 10, height: 10))
+        }
         if let image {
             let tint: NSColor = style == .primary ? .white : selected ? Palette.selectedSymbol : Palette.muted
             drawSymbol(image, tint: tint, in: NSRect(x: x, y: bounds.midY - 8.5, width: 17, height: 17))
@@ -175,27 +198,13 @@ extension Surface {
     }
 }
 
-final class ActionSwitch: NSSwitch {
-    private var handler: (Bool) -> Void = { _ in }
-    convenience init(_ name: String, _ value: Bool, _ handler: @escaping (Bool) -> Void) {
-        self.init(frame: .zero)
-        self.handler = handler
-        controlSize = .small
-        state = value ? .on : .off
-        target = self
-        action = #selector(change)
-        setAccessibilityLabel(name)
-    }
-    @objc private func change() { handler(state == .on) }
-}
-
 /// Show the confirmed state even when the popover isn't the key window.
 /// Changing focus must not make an active session look disabled.
-final class LidSwitch: NSButton {
+final class ActionSwitch: NSButton {
     private var confirmed = false
     private var handler: (Bool) -> Void = { _ in }
 
-    convenience init(_ on: Bool, _ handler: @escaping (Bool) -> Void) {
+    convenience init(_ name: String, _ on: Bool, _ handler: @escaping (Bool) -> Void) {
         self.init(frame: .zero)
         self.handler = handler
         confirmed = on
@@ -206,8 +215,16 @@ final class LidSwitch: NSButton {
         target = self
         action = #selector(change)
         setAccessibilityRole(.checkBox)
-        setAccessibilityLabel("合盖保持唤醒")
+        setAccessibilityLabel(name)
         setAccessibilityValue(NSNumber(value: on))
+    }
+
+    func update(on: Bool, enabled: Bool) {
+        confirmed = on
+        state = on ? .on : .off
+        setAccessibilityValue(NSNumber(value: on))
+        isEnabled = enabled
+        needsDisplay = true
     }
 
     @objc private func change() {
@@ -233,6 +250,7 @@ final class Aurora: Surface {
     var counter = "" { didSet { needsDisplay = true } }
     private var dateText = ""
     private var dateValue: Date?
+    private var dateIsToday = false
 
     override func draw(_ dirtyRect: NSRect) {
         let rect = bounds, w = rect.width, h = rect.height
@@ -292,16 +310,20 @@ final class Aurora: Surface {
                                 accessibilityDescription: nil) {
             drawSymbol(symbol, tint: tint, in: NSRect(x: 30, y: 30, width: 28, height: 28))
         }
-        let title = active ? counter : "待机中"
+        let title = active ? counter : "未开启"
         let font = active ? NSFont.monospacedDigitSystemFont(ofSize: 27, weight: .semibold)
                           : NSFont.systemFont(ofSize: 18, weight: .bold)
         (title as NSString).draw(at: .init(x: 88, y: active ? 17 : 20),
                                  withAttributes: [.font: font, .foregroundColor: NSColor.white])
-        if let date = session?.deadline, date != dateValue {
+        if let date = session?.deadline, date != dateValue || dateIsToday != Calendar.current.isDateInToday(date) {
             dateValue = date
-            dateText = "结束于 " + date.formatted(.dateTime.year().month().day().hour().minute().locale(Locale(identifier: "zh_Hans_CN")))
+            dateIsToday = Calendar.current.isDateInToday(date)
+            let format = DateFormatter()
+            format.locale = Locale(identifier: "zh_Hans_CN")
+            format.dateFormat = dateIsToday ? "'今天' HH:mm '结束'" : "M月d日 HH:mm '结束'"
+            dateText = format.string(from: date)
         }
-        let subtitle = active ? (session?.deadline == nil ? "保持唤醒，直到手动结束" : dateText) : "遵循系统休眠设置"
+        let subtitle = active ? (session?.deadline == nil ? "保持唤醒，直到手动结束" : dateText) : "电脑会按系统设置休眠"
         (subtitle as NSString).draw(at: .init(x: 88, y: active ? 53 : 49),
                                     withAttributes: [.font: NSFont.systemFont(ofSize: 12), .foregroundColor: NSColor(rgb: 0xDBDFFD)])
     }

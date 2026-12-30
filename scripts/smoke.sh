@@ -37,24 +37,22 @@ grep -q 'settings exited: true' .build/ui.log
 grep -q 'clock hidden: true' .build/ui.log
 grep -q 'hidden expired: true' .build/ui.log
 grep -q 'notification isolated: true' .build/ui.log
-grep -q 'lid choice: true' .build/ui.log
-grep -q 'panel bounds: choose-lid .*fits: true' .build/ui.log
+grep -q 'stable tabs: true fresh deadline: true' .build/ui.log
+grep -q 'one click: true .*layout: true' .build/ui.log
+grep -q 'quick close: true' .build/ui.log
+grep -q 'panel bounds: requested .*fits: true' .build/ui.log
 if grep -q 'fits: false' .build/ui.log; then exit 1; fi
 grep -q 'menu start: true' .build/ui.log
 grep -q 'menu end: true' .build/ui.log
-grep -q 'follow: true' .build/ui.log
-grep -q 'takeover: true' .build/ui.log
 grep -q 'renewed: true' .build/ui.log
 grep -q 'lid stopped: true' .build/ui.log
+grep -q 'time entry: true' .build/ui.log
 grep -q 'switch loop: true' .build/ui.log
 grep -q 'policy replay: true' .build/ui.log
 grep -q 'battery transitions: true' .build/ui.log
 grep -q 'history retained: true' .build/ui.log
 for state in 'open battery' 'closed battery' 'open AC' 'closed AC'; do
     grep -q "phase: $state receipts:" .build/ui.log
-done
-for state in switch-following switch-takeover; do
-    grep -q "panel bounds: $state .*fits: true" .build/ui.log
 done
 if pmset -g assertions | grep -F "pid $pid("; then exit 1; fi
 ioclasscount RootDomainUserClient
