@@ -10,7 +10,7 @@ cp Resources/Info.plist "$bundle/Contents/"
 cp "$bin/NeverSleep" "$bin/LidGuard" "$bundle/Contents/MacOS/"
 codesign -s - --force "$bundle"
 ioclasscount RootDomainUserClient
-"$bundle/Contents/MacOS/NeverSleep" --check-ui >.build/ui.log 2>&1 &
+"$bundle/Contents/MacOS/NeverSleep" --check-ui "$@" >.build/ui.log 2>&1 &
 pid=$!
 trap 'kill "$pid" 2>/dev/null || true' EXIT
 for attempt in {1..24}; do

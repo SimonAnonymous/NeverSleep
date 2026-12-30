@@ -20,6 +20,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var lastActive: Bool?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        #if DEBUG
+        if CommandLine.arguments.contains("--check-ui") {
+            if CommandLine.arguments.contains("--light") { NSApp.appearance = NSAppearance(named: .aqua) }
+            if CommandLine.arguments.contains("--dark") { NSApp.appearance = NSAppearance(named: .darkAqua) }
+        }
+        #endif
         let panel = Panel(model: model, settings: { [weak self] in self?.openSettings() })
         let host = NSHostingController(rootView: panel)
         host.sizingOptions = [.preferredContentSize]
@@ -65,6 +71,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let button = item.button else { return }
         model.reconcile()
         NSApp.activate(ignoringOtherApps: true)
+        popover.appearance = NSApp.effectiveAppearance
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
     }
 

@@ -27,19 +27,19 @@ struct Panel: View {
     let settings: () -> Void
     @Environment(\.colorScheme) private var scheme
     private let cn = Locale(identifier: "zh_Hans_CN")
-    private let glow = Color(red: 1, green: 0.75, blue: 0.29)
+    private var palette: Palette { Palette(scheme: scheme) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 15) {
             HStack {
-                Text("NeverSleep").font(.headline)
+                Text("NeverSleep").font(.system(size: 15, weight: .bold, design: .rounded)).foregroundStyle(palette.foreground)
                 Spacer()
                 Button(action: settings) { Image(systemName: "gearshape") }
                     .help("设置").keyboardShortcut(",")
                 Button { NSApp.terminate(nil) } label: { Image(systemName: "power") }
                     .help("退出").keyboardShortcut("q")
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.plain).foregroundStyle(palette.muted)
             hero
             if let old = model.suspended, !old.expired(at: Date()) {
                 HStack {
@@ -50,9 +50,9 @@ struct Panel: View {
                 }.controlSize(.small)
             }
             if model.session == nil { startControls }
-            Divider()
+            Divider().overlay(palette.border)
             HStack {
-                Text("保持唤醒").font(.subheadline.weight(.medium))
+                Text("保持唤醒").font(.subheadline.weight(.medium)).foregroundStyle(palette.muted)
                 Spacer()
                 if case .battery(let battery) = model.battery {
                     Label("\(battery.percent)%", systemImage: battery.pluggedIn ? "powerplug" : "battery.75")
@@ -63,15 +63,16 @@ struct Panel: View {
                 ForEach(Kind.allCases, id: \.self) { kind in
                     let selected = model.prefs.protections.contains(kind)
                     Button { model.toggle(kind) } label: {
-                        Label(kind.name, systemImage: kind.symbol)
+                        Label {
+                            Text(kind.name)
+                        } icon: {
+                            Image(systemName: kind.symbol)
+                                .foregroundStyle(selected ? palette.selectedSymbol : palette.muted)
+                        }
                             .font(.system(size: 12, weight: .medium))
                             .frame(maxWidth: .infinity, minHeight: 32)
-                            .background(selected ? Color.accentColor.opacity(0.15) : Color.secondary.opacity(0.08),
-                                        in: RoundedRectangle(cornerRadius: 8))
-                            .foregroundStyle(selected ? (scheme == .dark ? Color.cyan : Color.accentColor) : Color.secondary)
-                            .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(PanelButton(selected: selected))
                     .accessibilityValue(selected ? "开" : "关")
                     .help(kind == .disk ? "请求磁盘保持运转，包括支持此功能的外置盘。" : "至少保留一项。显示器保持唤醒时，系统也会保持唤醒。")
                 }
@@ -90,10 +91,12 @@ struct Panel: View {
             if model.session != nil {
                 Button { model.stop() } label: {
                     Label("结束会话", systemImage: "stop.fill").frame(maxWidth: .infinity)
-                }.buttonStyle(.borderedProminent).controlSize(.large)
+                }.buttonStyle(SessionButton())
             }
         }
         .padding(18).frame(width: 352).fixedSize(horizontal: false, vertical: true)
+        .background(palette.canvas)
+        .tint(palette.control)
         .environment(\.locale, cn)
     }
 
@@ -119,15 +122,19 @@ struct Panel: View {
     private var hero: some View {
         HStack(spacing: 16) {
             ZStack {
-                Circle().stroke(.white.opacity(0.16), lineWidth: 3)
+                let tint = model.session == nil ? Palette.lilac : Palette.ice
+                Circle().fill(RadialGradient(colors: [tint.opacity(0.21), tint.opacity(0.035)],
+                                             center: .center, startRadius: 0, endRadius: 30))
+                Circle().stroke(LinearGradient(colors: [tint.opacity(0.7), Color(rgb: 0x756FFF).opacity(0.28)],
+                                               startPoint: .topLeading, endPoint: .bottomTrailing), lineWidth: 2)
                 if let s = model.session {
                     let total = s.deadline?.timeIntervalSince(s.started) ?? 1
                     let left = s.deadline?.timeIntervalSinceNow ?? 1
                     Circle().trim(from: 0, to: max(0, min(1, left / total)))
-                        .stroke(glow, style: StrokeStyle(lineWidth: 3, lineCap: .round)).rotationEffect(.degrees(-90))
+                        .stroke(AngularGradient(colors: [Palette.ice, Color(rgb: 0x9484FF), Palette.ice], center: .center), style: StrokeStyle(lineWidth: 3, lineCap: .round)).rotationEffect(.degrees(-90))
                 }
                 Image(systemName: model.session == nil ? "moon.stars.fill" : "sun.max.fill")
-                    .font(.system(size: 24)).foregroundStyle(model.session == nil ? Color.white : glow)
+                    .font(.system(size: 24)).foregroundStyle(tint).shadow(color: tint.opacity(0.32), radius: 7)
             }.frame(width: 56, height: 56)
             VStack(alignment: .leading, spacing: 4) {
                 if let session = model.session {
@@ -137,16 +144,13 @@ struct Panel: View {
                     } else { Text("保持唤醒，直到手动结束") }
                 } else {
                     Text("待机中").font(.title2.bold())
-                    Text("遵循系统休眠设置")
+                    Text("遵循系统休眠设置").foregroundStyle(Color(rgb: 0xCBD0F6))
                 }
             }.font(.callout).lineLimit(1).minimumScaleFactor(0.75)
             Spacer(minLength: 0)
         }
         .padding(16).foregroundStyle(.white)
-        .background(LinearGradient(colors: [Color(red: 0.07, green: 0.12, blue: 0.23),
-                                           Color(red: 0.14, green: 0.25, blue: 0.43)],
-                                   startPoint: .topLeading, endPoint: .bottomTrailing),
-                    in: RoundedRectangle(cornerRadius: 15))
+        .background(Aurora(active: model.session != nil))
     }
 
     private var startControls: some View {
@@ -160,8 +164,9 @@ struct Panel: View {
                 LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: min(4, model.prefs.presets.count))) {
                     ForEach(model.prefs.presets, id: \.self) { n in
                         Button { model.start(until: Date().addingTimeInterval(Double(n) * 60)) } label: {
-                            Text(duration(n)).lineLimit(1).minimumScaleFactor(0.7).frame(maxWidth: .infinity, minHeight: 22)
-                        }
+                            Text(duration(n)).font(.system(size: 12, weight: .medium)).lineLimit(1).minimumScaleFactor(0.7)
+                                .frame(maxWidth: .infinity, minHeight: 28)
+                        }.buttonStyle(PanelButton())
                     }
                 }
             } else if model.mode == 1 {
@@ -186,7 +191,7 @@ struct Panel: View {
                 } label: {
                     Label(model.mode == 0 ? "无限期保持唤醒" : "开始保持唤醒",
                           systemImage: model.mode == 0 ? "infinity" : "play.fill").frame(maxWidth: .infinity)
-                }.buttonStyle(.borderedProminent).controlSize(.large)
+                }.buttonStyle(SessionButton())
             }
         }
     }

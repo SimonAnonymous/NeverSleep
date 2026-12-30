@@ -1,12 +1,13 @@
-# NeverSleep
+<p align="center"><img src="docs/icon.png" width="96" alt="NeverSleep 日出图标"></p>
+<h1 align="center">NeverSleep</h1>
 
 一款简体中文的 macOS 菜单栏工具。下载大文件时可以让系统保持运行、允许屏幕熄灭。演示时可以同时保持系统和显示器唤醒。会话到期或电量过低时，应用会释放本次防休眠请求。
 
 [下载最新版本](https://github.com/SimonAnonymous/NeverSleep/releases/latest) · [MIT 许可证](LICENSE) · macOS 13 及以上
 
-<p>
-  <img src="docs/menu.png" width="312" alt="待机面板，含快速开始、定时和指定时间">
-  <img src="docs/settings.png" width="399" alt="通用设置，含通知、菜单栏和低电量保护">
+<p align="center">
+  <img src="docs/menu.png" width="338" alt="深色外观，含快速开始、定时和指定时间">
+  <img src="docs/menu-light.png" width="338" alt="浅色外观，含快速开始、定时和指定时间">
 </p>
 
 ## 安装
@@ -27,7 +28,7 @@
 | 使用电池时自动停止 | 在「通用」中设置停止阈值。默认使用电池且电量低于 20% 时结束，接电时忽略 |
 | 查看当前请求 | 在「诊断」中查看本次运行创建、持有和释放的断言数，以及整机电源管理连接数 |
 
-登录启动、通知和程序坞显示默认关闭。首次启用通知时会申请授权。意外退出后，如果上次会话尚未到期，应用会询问是否继续。恢复会话不会自动打开合盖模式。
+[设置面板](docs/settings.png)中的登录启动、通知和程序坞显示默认关闭。首次启用通知时会申请授权。意外退出后，如果上次会话尚未到期，应用会询问是否继续。恢复会话不会自动打开合盖模式。
 
 ### 合盖保持唤醒（实验性）
 
@@ -57,7 +58,7 @@ open dist/NeverSleep.app
 ### 验证
 
 - `./scripts/test.sh` 用模拟设备检查断言增删、失败回滚、倒计时边界、电池阈值、合盖开关去重和异常恢复。
-- `./scripts/smoke.sh` 需要登录桌面并先退出正在运行的 NeverSleep。它会打开调试版，使用独立设置运行 6 秒真实会话，通过 `pmset -g assertions` 检查三类请求，并验证到期释放和退出。此测试不会开启合盖模式。
+- `./scripts/smoke.sh` 需要登录桌面并先退出正在运行的 NeverSleep。它会打开调试版，使用独立设置运行 6 秒真实会话，通过 `pmset -g assertions` 检查三类请求，并验证到期释放和退出。此测试不会开启合盖模式。加上 `--light` 或 `--dark` 可分别检查浅色与深色外观，不会改变系统设置。
 - 使用 `ioclasscount RootDomainUserClient` 可查看整机计数。其他应用也会影响该数值，可通过 `ioreg -r -c RootDomainUserClient -w0 | grep -E 'NeverSleep|LidGuard'` 检查归属。
 
 ### 实现和隐私

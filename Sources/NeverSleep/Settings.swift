@@ -4,6 +4,9 @@ import WakeCore
 
 struct SettingsView: View {
     @ObservedObject var model: Model
+    @Environment(\.colorScheme) private var scheme
+    private var palette: Palette { Palette(scheme: scheme) }
+
     var body: some View {
         Form {
             Section("通用") {
@@ -34,8 +37,8 @@ struct SettingsView: View {
                                 model.prefs.presets.removeAll { $0 == n }
                             } label: {
                                 HStack {
-                                    Text(duration(n)).lineLimit(1).minimumScaleFactor(0.7)
-                                    Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                                    Text(duration(n)).foregroundStyle(palette.accent).lineLimit(1).minimumScaleFactor(0.7)
+                                    Image(systemName: "xmark.circle.fill").foregroundStyle(palette.muted)
                                 }.frame(maxWidth: .infinity)
                             }
                             .buttonStyle(.borderless).help("移除预设")
@@ -66,6 +69,9 @@ struct SettingsView: View {
             }
         }
         .formStyle(.grouped).frame(width: 465, height: 650)
+        .scrollContentBackground(.hidden)
+        .background(palette.canvas)
+        .tint(palette.control)
         .environment(\.locale, Locale(identifier: "zh_Hans_CN"))
     }
 }
