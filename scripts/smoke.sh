@@ -47,6 +47,7 @@ grep -q 'takeover: true' .build/ui.log
 grep -q 'renewed: true' .build/ui.log
 grep -q 'lid stopped: true' .build/ui.log
 grep -q 'switch loop: true' .build/ui.log
+grep -q 'policy replay: true' .build/ui.log
 grep -q 'battery transitions: true' .build/ui.log
 grep -q 'history retained: true' .build/ui.log
 for state in 'open battery' 'closed battery' 'open AC' 'closed AC'; do

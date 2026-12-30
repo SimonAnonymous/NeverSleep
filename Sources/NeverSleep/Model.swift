@@ -17,6 +17,7 @@ final class Model: NSObject, ObservableObject {
     @Published private(set) var batteryRenewalCount = 0
     private var pendingBatteryRenewal = false
     private var pendingCause: RenewalSchedule.Cause?
+    private var policyCheckPending = false
     private var requestContext = ""
     private var requestTime: Date?
     private(set) var history = LidHistory()
@@ -35,7 +36,10 @@ final class Model: NSObject, ObservableObject {
     @Published private(set) var lidMode: LidMode?
     @Published private(set) var trackingAvailable = true
     var lidOn: Bool { lidStatus.enabled }
-    var lidAllowed: Bool { !crowded && count != nil && session != nil && !lidBusy }
+    var lidAllowed: Bool {
+        !crowded && count != nil && session != nil && !lidBusy &&
+            (lidStatus != .disconnected || lid.retryAvailable)
+    }
     @Published private(set) var lidBusy = false
     @Published private(set) var login = SMAppService.mainApp.status
     @Published var mode = 0
@@ -61,6 +65,7 @@ final class Model: NSObject, ObservableObject {
     private var uiTimer: Timer?
     #if DEBUG
     var countdownRunning: Bool { uiTimer?.isValid == true }
+    func simulatePolicy(_ sleep: Bool) { lidMonitor.simulatePolicy(sleep) }
     func simulateLid(closed: Bool, onBattery: Bool) {
         guard CommandLine.arguments.contains("--check-ui"),
               let value = Battery(current: 80, maximum: 100, pluggedIn: !onBattery) else { return }
@@ -118,8 +123,10 @@ final class Model: NSObject, ObservableObject {
             guard let self else { return }
             self.history.record("系统读数 · " + (sleep ? "合盖会睡眠" : "合盖不触发睡眠") + " · " + self.lidContext)
             self.objectWillChange.send()
-            guard sleep, self.lidStatus == .following, self.lidAllowed else { return }
-            self.setLid(.automatic)
+            // An event may arrive while the helper is acknowledging a different
+            // command. Keep only the latest observation until that reply arrives.
+            self.policyCheckPending = sleep && (self.lidOn || self.lidBusy)
+            self.checkPendingPolicy()
         }
         lidMonitor.onResult = { [weak self] result in
             self?.lidTrial = result
@@ -151,11 +158,27 @@ final class Model: NSObject, ObservableObject {
         checkHealth()
     }
 
+    private func checkPendingPolicy() {
+        guard policyCheckPending, lidAllowed, !lid.waiting, lidOn, let lidMode,
+              session?.expired(at: Date()) == false else { return }
+        policyCheckPending = false
+        switch lidMode {
+        case .automatic: setLid(.automatic, rechecking: true)
+        case .takeOver: lidMonitor.renewForPolicyChange()
+        }
+    }
+
     func checkHealth() {
         guard !checking else { return }
         checking = true
         Task {
-            count = await Task.detached(priority: .utility) { Health.clientCount() }.value
+            var reading = await Task.detached(priority: .utility) { Health.clientCount() }.value
+            if reading == nil && lidOn {
+                // A single failed diagnostic must not tear down an active lease.
+                try? await Task.sleep(for: .milliseconds(250))
+                reading = await Task.detached(priority: .utility) { Health.clientCount() }.value
+            }
+            count = reading
             checking = false
             if crowded || count == nil {
                 NSLog("RootDomainUserClient high or unavailable: %d", count ?? -1)
@@ -164,10 +187,14 @@ final class Model: NSObject, ObservableObject {
         }
     }
 
-    func setLid(_ command: LidCommand) {
+    func setLid(_ command: LidCommand, rechecking: Bool = false) {
         if command != .stop {
             guard LidMode(command) != nil, lidAllowed, lidStatus != .restoreFailed,
                   session?.expired(at: Date()) == false else { return }
+            if lidStatus == .disconnected && !lid.prepareManualRetry() {
+                lidWarning = "原合盖助手尚未退出，请保持开盖，稍后重新选择模式。"
+                return
+            }
             trackingAvailable = lidMonitor.start()
             guard trackingAvailable else {
                 lidWarning = "无法监听合盖状态，未开启合盖保护。请重新打开应用。"
@@ -183,8 +210,10 @@ final class Model: NSObject, ObservableObject {
             lidMonitor.checkLastSleep()
             lidMonitor.stop()
         }
-        pendingCause = nil
-        let action = command == .stop ? "请求撤销" : command == .takeOver ? "选择主动接管" : "选择自动跟随"
+        policyCheckPending = false
+        pendingCause = rechecking ? .policy : nil
+        let action = rechecking ? "复核自动跟随策略" :
+            command == .stop ? "请求撤销" : command == .takeOver ? "选择主动接管" : "选择自动跟随"
         history.record(action + " · " + requestContext)
         pendingBatteryRenewal = false
         lidBusy = true
@@ -200,6 +229,10 @@ final class Model: NSObject, ObservableObject {
 
     private func lidResponse(_ command: LidCommand?, _ receipt: LidReceipt) {
         let status = receipt.status
+        defer {
+            if !lidOn { policyCheckPending = false }
+            else { checkPendingPolicy() }
+        }
         history.response(receipt, to: command, cause: pendingCause, context: requestContext, sent: requestTime)
         requestTime = nil
         pendingCause = nil
@@ -227,7 +260,10 @@ final class Model: NSObject, ObservableObject {
         case .changed: lidWarning = "合盖策略刚刚变化，请重新开启。"
         case .rejected: lidWarning = "系统未接受本次合盖请求。请检查电源管理连接数，或重开应用。"
         case .renewalFailed: lidWarning = "重新提交合盖请求失败，本次接管已撤销，请保持开盖。"
-        case .disconnected: lidWarning = "合盖助手无响应，请保持开盖并重开应用检查恢复情况。"
+        case .disconnected:
+            lidWarning = lid.retryAvailable
+                ? "合盖助手已断开，请保持开盖。重新选择模式可重试一次。"
+                : "合盖助手无响应，请保持开盖并重开应用检查恢复情况。"
         case .restoreFailed: lidWarning = "无法确认是否已撤销本次合盖请求，请保持开盖并重试。"
         }
         if let lidWarning { NSLog("%@", lidWarning) }

@@ -116,6 +116,18 @@ final class LidClient {
     private var child: Process?
     private var input: FileHandle?
     private var initiated = false
+    private var retryUsed = false
+    var retryAvailable: Bool { initiated && !retryUsed && input == nil }
+
+    // One user-initiated retry after the previous process has actually gone.
+    // A periodic renewal must never launch a helper or reopen a connection.
+    func prepareManualRetry() -> Bool {
+        guard retryAvailable, child?.isRunning != true else { return false }
+        retryUsed = true
+        child = nil
+        initiated = false
+        return true
+    }
     private var replies = LidReplies()
     var waiting: Bool { replies.waiting }
     private var timeout: Task<Void, Never>?
@@ -144,10 +156,10 @@ final class LidClient {
                 bytes.append(contentsOf: data)
                 guard bytes.count == LidReceipt.length else { continue }
                 guard let reply = LidReceipt(bytes: bytes) else { break }
-                await self?.receive(reply)
+                await self?.receive(reply, from: task)
                 bytes.removeAll(keepingCapacity: true)
             }
-            await self?.receive(LidReceipt(.disconnected))
+            await self?.receive(LidReceipt(.disconnected), from: task)
         }
     }
 
@@ -172,8 +184,8 @@ final class LidClient {
         }
     }
 
-    private func receive(_ reply: LidReceipt) {
-        guard input != nil else { return }
+    private func receive(_ reply: LidReceipt, from sender: Process) {
+        guard sender === child, input != nil else { return }
         if reply.status == .disconnected {
             finish()
             onReply?(nil, LidReceipt(.disconnected))

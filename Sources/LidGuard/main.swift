@@ -88,12 +88,44 @@ private func run() -> Int32 {
 }
 
 private func handle<D: LidDevice>(_ lease: inout LidLease<D>, device: LidDeviceIO? = nil) -> Int32 {
-    // EOF is the crash/quit cleanup path, even when the parent cannot read the reply.
+    // The UI owns the session, deadline and battery policy. Cover only brief
+    // stalls, allowing a little slack for its normal one-second timer.
+    let interval = LidMaintenance.interval
+    let grace: TimeInterval = 0.20
+    let maximumSilence: TimeInterval = 5
+    var nextRenewal: TimeInterval = 0
+    var expires: TimeInterval = 0
+    var result: Int32 = 0
     var command: UInt8 = 0
-    while read(STDIN_FILENO, &command, 1) == 1 {
-        guard let request = LidCommand(rawValue: command) else { break }
+    while true {
+        if lease.canRenew {
+            let remaining = min(nextRenewal, expires) - ProcessInfo.processInfo.systemUptime
+            let timeout = Int32((max(0, remaining) * 1000).rounded(.up))
+            var pfd = pollfd(fd: STDIN_FILENO, events: Int16(POLLIN), revents: 0)
+            let ready = poll(&pfd, 1, timeout)
+            if ready < 0 && errno == EINTR { continue }
+            guard ready >= 0 else { result = 4; break }
+            if ready == 0 {
+                // No synthetic replies. If protection can no longer be held,
+                // close the pipe so the parent invalidates the active state.
+                let now = ProcessInfo.processInfo.systemUptime
+                guard now < expires else { result = 4; break }
+                guard now >= nextRenewal else { continue }
+                device?.resetCode()
+                guard lease.perform(.renew).enabled, lease.canRenew else { result = 4; break }
+                nextRenewal = ProcessInfo.processInfo.systemUptime + interval
+                continue
+            }
+        }
+        // A pending command or EOF always takes precedence over a fallback write.
+        guard read(STDIN_FILENO, &command, 1) == 1, let request = LidCommand(rawValue: command) else { break }
         device?.resetCode()
         let status = lease.perform(request)
+        if lease.canRenew {
+            let now = ProcessInfo.processInfo.systemUptime
+            expires = now + maximumSilence
+            nextRenewal = now + interval + grace
+        }
         var code = device?.lastCode
         #if DEBUG
         if device == nil && status == .requested { code = 0 }
@@ -103,16 +135,24 @@ private func handle<D: LidDevice>(_ lease: inout LidLease<D>, device: LidDeviceI
         if sent != reply.count { break }
     }
     do { try lease.restore() } catch { return 3 }
-    return 0
+    return result
 }
 
 #if DEBUG
-// Reproduce an existing "No" snapshot through the actual pipe protocol without changing the Mac.
+// Simulate an existing override or a stale sleep policy without changing the Mac.
 private struct SimulatedLid: LidDevice {
-    func causesSleep() -> Bool? { false }
+    func causesSleep() -> Bool? { CommandLine.arguments.contains("--stale-policy") }
     func prepareToEnable() {}
-    func setDisabled(_ disabled: Bool) {}
-    func renew() {}
+    private func trace(_ event: String) {
+        guard CommandLine.arguments.contains("--trace-lid") else { return }
+        let line = "\(ProcessInfo.processInfo.systemUptime) \(event)\n"
+        FileHandle.standardError.write(Data(line.utf8))
+    }
+    func setDisabled(_ disabled: Bool) { trace(disabled ? "enable" : "clear") }
+    func renew() throws {
+        trace("renew")
+        if CommandLine.arguments.contains("--fail-renewal") { throw LidDeviceIO.Failure.rejected }
+    }
 }
 
 private func simulate() -> Int32 {

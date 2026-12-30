@@ -17,8 +17,11 @@ enum SystemEvidence {
                          "--predicate", """
             (process == "powerd" AND (eventMessage CONTAINS "EvaluateClamshell. Disable" OR
              eventMessage CONTAINS "Received kIOMessageSystemWillSleep" OR
-             eventMessage CONTAINS "Entering Sleep state due to 'Clamshell Sleep'")) OR
-            (process == "loginwindow" AND eventMessage CONTAINS "shouldSleepWhenClosed=")
+             eventMessage CONTAINS "Entering Sleep state due to 'Clamshell Sleep'" OR
+             eventMessage CONTAINS "Entering DarkWake state due to 'Clamshell Sleep'")) OR
+            (process == "kernel" AND eventMessage CONTAINS "PMRD: dark wake entry") OR
+            (process == "loginwindow" AND (eventMessage CONTAINS "shouldSleepWhenClosed=" OR
+             eventMessage CONTAINS "logoutType:2 - Restart, subLogoutType:1 - SoftwareUpdate"))
             """]
         log.standardInput = FileHandle.nullDevice
         log.standardOutput = output

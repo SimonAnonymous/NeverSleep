@@ -10,6 +10,8 @@ public struct LidEvidence: Equatable, Sendable {
         case opened = "开盖"
         case willSleep = "系统准备睡眠"
         case slept = "系统因合盖进入睡眠"
+        case darkWake = "系统进入后台唤醒（DarkWake）"
+        case updateRestart = "系统更新请求重启"
     }
 
     public let timestamp: String
@@ -33,7 +35,12 @@ public struct LidEvidence: Equatable, Sendable {
                 }
             } else if line.contains("Received kIOMessageSystemWillSleep") { kind = .willSleep }
             else if line.contains("Entering Sleep state due to 'Clamshell Sleep'") { kind = .slept }
+            else if line.contains("Entering DarkWake state due to 'Clamshell Sleep'") { kind = .darkWake }
             else { return nil }
+        } else if line.contains(" kernel[") && line.contains("PMRD: dark wake entry") {
+            kind = .darkWake
+        } else if line.contains(" loginwindow[") && line.contains("logoutType:2 - Restart, subLogoutType:1 - SoftwareUpdate") {
+            kind = .updateRestart
         } else if line.contains(" loginwindow[") && line.contains("shouldSleepWhenClosed=") {
             if line.contains("closed=1, shouldSleepWhenClosed=0") { kind = .closedAllow }
             else if line.contains("closed=1, shouldSleepWhenClosed=1") { kind = .closedSleep }

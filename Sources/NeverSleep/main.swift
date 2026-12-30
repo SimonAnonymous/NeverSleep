@@ -211,6 +211,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         return await waitFor(nil) && model.session == nil && model.totals.2 == 0
     }
 
+    /// Deliver a policy change synchronously before the previous reply can be read.
+    private func exercisePolicyReplay() async -> Bool {
+        model.start(until: nil)
+        defer { model.stop() }
+        model.setLid(.automatic)
+        model.simulateLid(closed: false, onBattery: false)
+        model.simulatePolicy(false)
+        model.simulatePolicy(true)
+        for _ in 0..<100 where model.lidBusy { try? await Task.sleep(for: .milliseconds(15)) }
+        func rechecks() -> Int {
+            model.history.events.filter { $0.text.contains("复核自动跟随策略") }.count
+        }
+        guard model.lidStatus == .following, rechecks() == 1 else { return false }
+        for _ in 0..<100 { model.simulatePolicy(true) }
+        guard rechecks() == 1 else { return false }
+        model.simulatePolicy(false)
+        model.setLid(.takeOver)
+        model.simulatePolicy(true)
+        for _ in 0..<20 where model.renewalCount == 0 { try? await Task.sleep(for: .milliseconds(10)) }
+        guard model.lidMode == .takeOver, model.renewalCount == 1,
+              model.history.lastSuccess?.text.contains("策略变化") == true else { return false }
+        model.setLid(.automatic)
+        model.simulatePolicy(false)
+        model.simulatePolicy(true)
+        model.simulatePolicy(false)
+        for _ in 0..<100 where model.lidBusy { try? await Task.sleep(for: .milliseconds(15)) }
+        return model.lidStatus == .following && rechecks() == 1
+    }
+
     private func exerciseBattery() async -> Bool {
         let original = model.prefs.lowBattery
         model.prefs.lowBattery = false
@@ -323,6 +352,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             print("expired:", model.session == nil, "totals:", model.totals)
             let switched = await exerciseSwitches(in: host.view)
             print("switch loop:", switched)
+            let replay = await exercisePolicyReplay()
+            print("policy replay:", replay)
+            for _ in 0..<100 where model.lidBusy { try? await Task.sleep(for: .milliseconds(15)) }
             let battery = await exerciseBattery()
             print("battery transitions:", battery)
             try? await Task.sleep(for: .milliseconds(200))

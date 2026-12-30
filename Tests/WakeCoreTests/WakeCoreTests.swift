@@ -29,7 +29,9 @@ private final class Fake: AssertionDriver, LidDevice {
     }
     func causesSleep() -> Bool? { sleeps }
     var renewFails = false
+    var renewals = 0
     func renew() throws {
+        renewals += 1
         if renewFails { throw Fault.refused }
         try setDisabled(true)
     }
@@ -434,11 +436,87 @@ private func temporaryFile() -> URL {
     defer { try? FileManager.default.removeItem(at: file) }
     var lease = LidLease(device: fake, journal: file, boot: "test")
     #expect(lease.perform(.automatic) == .requested)
+    #expect(!lease.canRenew)
+    fake.sleeps = true  // The shared policy was cleared before the mode switch.
     #expect(lease.perform(.takeOver) == .requested)
+    #expect(lease.canRenew)
+    #expect(fake.sleeps == false)
+    #expect(fake.renewals == 1)
+    #expect(lease.perform(.takeOver) == .requested)
+    #expect(fake.renewals == 1)
     #expect(lease.perform(.renew) == .requested)
-    #expect(fake.changes == [true, true])
+    #expect(fake.changes == [true, true, true])
     #expect(fake.connects == 1)
     #expect(lease.perform(.stop) == .off)
+    #expect(!lease.canRenew)
+}
+
+@Test func automaticRechecksOwnedRequestWithoutStartingPeriodicRenewal() {
+    let fake = Fake()
+    let file = temporaryFile()
+    defer { try? FileManager.default.removeItem(at: file) }
+    var lease = LidLease(device: fake, journal: file, boot: "test")
+    #expect(lease.perform(.automatic) == .requested)
+    fake.sleeps = true
+    for _ in 0..<300 { #expect(lease.perform(.automatic) == .requested) }
+    #expect(fake.sleeps == false)
+    #expect(fake.renewals == 1)
+    #expect(!lease.canRenew)
+    #expect(lease.perform(.renew) == .requested)
+    fake.sleeps = nil
+    #expect(lease.perform(.automatic) == .snapshotPending)
+    #expect(lease.active)
+    #expect(fake.connects == 1)
+    #expect(fake.renewals == 1)
+    #expect(lease.perform(.stop) == .off)
+    #expect(fake.changes == [true, true, false])
+}
+
+@Test func failedPolicyRecheckAndPromotionWithdrawTheOwnedRequest() {
+    for command in [LidCommand.automatic, .takeOver] {
+        for failRestore in [false, true] {
+            let fake = Fake()
+            let file = temporaryFile()
+            defer { try? FileManager.default.removeItem(at: file) }
+            var lease = LidLease(device: fake, journal: file, boot: "test")
+            #expect(lease.perform(.automatic) == .requested)
+            fake.sleeps = true
+            fake.renewFails = true
+            fake.restoreFails = failRestore
+            #expect(lease.perform(command) == (failRestore ? .restoreFailed : .renewalFailed))
+            #expect(!lease.canRenew)
+            #expect(lease.active == failRestore)
+            #expect(FileManager.default.fileExists(atPath: file.path) == failRestore)
+            fake.restoreFails = false
+            #expect(lease.perform(.stop) == .off)
+            #expect(fake.changes == [true, false])
+            #expect(fake.connects == 1)
+            #expect(fake.renewals == 1)
+        }
+    }
+}
+
+@Test func failedStopBlocksAllRenewalsUntilCleanupSucceeds() {
+    let fake = Fake()
+    let file = temporaryFile()
+    defer { try? FileManager.default.removeItem(at: file) }
+    var lease = LidLease(device: fake, journal: file, boot: "test")
+    #expect(lease.perform(.takeOver) == .requested)
+    #expect(lease.canRenew)
+    fake.restoreFails = true
+    #expect(lease.perform(.stop) == .restoreFailed)
+    #expect(lease.active)
+    #expect(!lease.canRenew)
+    fake.restoreFails = false
+    for command in [LidCommand.renew, .automatic, .takeOver] {
+        #expect(lease.perform(command) == .restoreFailed)
+    }
+    #expect(fake.renewals == 0)
+    #expect(fake.changes == [true])
+    #expect(lease.perform(.stop) == .off)
+    #expect(!lease.canRenew)
+    #expect(fake.changes == [true, false])
+    #expect(!FileManager.default.fileExists(atPath: file.path))
 }
 
 @Test func oneHundredRoundTripsKeepOnlyTheCurrentMode() {
@@ -472,7 +550,7 @@ private func temporaryFile() -> URL {
     #expect(fake.changes == before)
     #expect(lease.perform(.takeOver) == .requested)
     #expect(lease.perform(.renew) == .requested)
-    #expect(fake.changes == before + [true])
+    #expect(fake.changes == before + [true, true])
     #expect(lease.perform(.stop) == .off)
 }
 

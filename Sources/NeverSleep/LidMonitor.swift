@@ -112,8 +112,9 @@ final class LidMonitor: NSObject {
         guard observing, lastPolicy != sleep else { return }
         lastPolicy = sleep
         onPolicyChange?(sleep)
-        if sleep { request(.policy) }
     }
+
+    func renewForPolicyChange() { request(.policy) }
 
     @objc private func maintain() { request(.periodic) }
 
@@ -131,6 +132,10 @@ final class LidMonitor: NSObject {
 
     #if DEBUG
     private var simulatedClosed: Bool?
+    func simulatePolicy(_ sleep: Bool) {
+        guard CommandLine.arguments.contains("--check-ui") else { return }
+        policyObserved(sleep)
+    }
     func simulateClosed(_ closed: Bool) {
         guard CommandLine.arguments.contains("--check-ui") else { return }
         simulatedClosed = closed

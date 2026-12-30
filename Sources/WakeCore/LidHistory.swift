@@ -67,7 +67,7 @@ public struct LidHistory: Equatable, Codable, Sendable {
         if closed {
             closedAt = time
             openAt = nil
-            sleepTime = nil
+            // Keep the last confirmed failure for log review until a new session.
             if let lastSuccess {
                 record("合盖前最后成功 · " + lastSuccess.text, at: lastSuccess.time)
             }
@@ -78,7 +78,7 @@ public struct LidHistory: Equatable, Codable, Sendable {
     }
 
     public mutating func slept(at time: Date, seconds: Int) {
-        guard sleepTime != time else { return }
+        guard sleepTime.map({ time > $0 }) ?? true else { return }
         sleepTime = time
         record("内核记录合盖睡眠 \(seconds) 秒", at: time)
     }

@@ -80,12 +80,14 @@ public enum LidStatus: UInt8, Sendable {
 /// token and is not guaranteed to change synchronously with a successful write.
 public struct LidLease<Device: LidDevice> {
     public enum Failure: Error { case unavailable, changed }
+    private enum OwnedRequestError: Error { case restorePending, renewalFailed }
     private let device: Device
     private let journal: URL
     private let boot: String
     public private(set) var status: LidStatus = .off
     private var explicitTakeover = false
     public private(set) var active = false  // Owns a write that must be balanced.
+    public var canRenew: Bool { active && explicitTakeover && status.enabled }
 
     public init(device: Device, journal: URL, boot: String) {
         self.device = device
@@ -94,13 +96,21 @@ public struct LidLease<Device: LidDevice> {
     }
 
     public mutating func enable(takeOver: Bool = false) throws {
+        guard status != .restoreFailed else { throw OwnedRequestError.restorePending }
         if active {
-            guard explicitTakeover != takeOver else { return }
-            if takeOver {
-                // Automatic already acquired this request. Reuse it and allow renewals.
-                explicitTakeover = true
+            if !explicitTakeover {
+                // A policy transition may have cleared our shared request. A
+                // promotion always reasserts it before acknowledging takeover.
+                if !takeOver {
+                    guard let sleep = device.causesSleep() else { status = .snapshotPending; return }
+                    guard sleep else { status = .requested; return }
+                }
+                try renewOwnedRequest()
+                explicitTakeover = takeOver
+                status = device.causesSleep() == false ? .requested : .snapshotPending
                 return
             }
+            guard !takeOver else { return }
             // Our own override masks the system's policy. Withdraw it once before
             // deciding whether automatic mode needs a request of its own.
             try restore()
@@ -125,9 +135,31 @@ public struct LidLease<Device: LidDevice> {
         status = device.causesSleep() == false ? .requested : .snapshotPending
     }
 
+    // Reuse the current connection. A rejected write ends the lease or
+    // keeps only the outstanding cleanup obligation when withdrawal fails.
+    private mutating func renewOwnedRequest() throws {
+        do { try device.renew() }
+        catch {
+            try restore()
+            throw OwnedRequestError.renewalFailed
+        }
+    }
+
     public mutating func restore() throws {
-        if !active {
+        // Stop has priority over late renewal commands, including after a
+        // failed withdrawal. Only a successful restore allows a new request.
+        explicitTakeover = false
+        do {
+            try withdraw()
             status = .off
+        } catch {
+            status = .restoreFailed
+            throw error
+        }
+    }
+
+    private mutating func withdraw() throws {
+        if !active {
             guard FileManager.default.fileExists(atPath: journal.path) else { return }
             guard try Data(contentsOf: journal) == Data(boot.utf8) else {
                 try FileManager.default.removeItem(at: journal)
@@ -139,8 +171,6 @@ public struct LidLease<Device: LidDevice> {
         // An independent display, power or system rule may still inhibit sleep.
         try device.setDisabled(false)
         active = false
-        explicitTakeover = false
-        status = .off
         try FileManager.default.removeItem(at: journal)
     }
 
@@ -149,21 +179,16 @@ public struct LidLease<Device: LidDevice> {
             switch command {
             case .stop: try restore()
             case .renew:
-                guard active, explicitTakeover else { return status }
-                do { try device.renew() }
-                catch {
-                    try restore()
-                    return .renewalFailed
-                }
+                guard canRenew else { return status }
+                try renewOwnedRequest()
             case .automatic, .takeOver: try enable(takeOver: command == .takeOver)
             }
             return status
-        } catch Failure.unavailable { return .unavailable }
+        } catch where status == .restoreFailed { return .restoreFailed }
+        catch OwnedRequestError.renewalFailed { return .renewalFailed }
+        catch Failure.unavailable { return .unavailable }
         catch Failure.changed { return .changed }
-        catch {
-            if command == .stop || active { return .restoreFailed }
-            return .rejected
-        }
+        catch { return .rejected }
     }
 }
 
