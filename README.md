@@ -3,7 +3,7 @@
 
 简体中文的 macOS 菜单栏工具，界面固定为深色。下载或导出时，可以让电脑继续运行、屏幕自动熄灭。演示时，打开「屏幕保持常亮」即可。
 
-[下载菜单栏版](https://github.com/SimonAnonymous/NeverSleep/releases/latest) · [独立命令行版](docs/CLI.md) · [首次安装指南](#安装) · [MIT 许可证](LICENSE) · macOS 13 及以上
+[下载菜单栏版](https://github.com/SimonAnonymous/NeverSleep/releases/latest) · [下载命令行版](https://github.com/SimonAnonymous/NeverSleep/releases/tag/cli-v1.0.0) · [首次安装指南](#安装) · [MIT 许可证](LICENSE) · macOS 13 及以上
 
 > **遇到「Apple 无法验证」？** 先点「完成」，核对安装包后，按[安装指南](#安装)在「隐私与安全性」中确认打开。
 
@@ -14,7 +14,7 @@
 
 ## 命令行版
 
-不需要安装或运行 `.app`。在仓库根目录执行 `./scripts/install-cli.sh` 后，可以直接从终端控制后台任务。
+可直接[下载 CLI 1.0.0](https://github.com/SimonAnonymous/NeverSleep/releases/tag/cli-v1.0.0)，不需要安装或运行 `.app`。如需从源码安装，请在仓库根目录执行 `./scripts/install-cli.sh`。
 
 ```sh
 neversleep start 2h    # 保持电脑运行两小时，允许屏幕熄灭

@@ -23,7 +23,9 @@ version="$("$tool" --version | awk '{print $NF}')"
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
 archive="NeverSleep-CLI-$version-macos-universal.tar.gz"
 cp docs/CLI.md LICENSE "$stage/"
-(cd "$stage" && COPYFILE_DISABLE=1 tar -czf "$archive" neversleep CLI.md LICENSE &&
+# Keep local account names, numeric IDs and extended metadata out of public archives.
+(cd "$stage" && COPYFILE_DISABLE=1 tar --format ustar --uid 0 --gid 0 --uname root --gname wheel \
+    -czf "$archive" neversleep CLI.md LICENSE &&
     shasum -a 256 "$archive" > "$archive.sha256")
 mv "$tool" "$stage/$archive" "$stage/$archive.sha256" dist/
 echo "已构建 dist/neversleep 和 dist/$archive"

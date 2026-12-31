@@ -2,6 +2,8 @@
 
 适用于 macOS 13 及以上。只需要一个 `neversleep` 可执行文件。无需安装或打开菜单栏应用，不需要管理员权限。
 
+[下载双架构压缩包](https://github.com/SimonAnonymous/NeverSleep/releases/download/cli-v1.0.0/NeverSleep-CLI-1.0.0-macos-universal.tar.gz) · [SHA-256 校验文件](https://github.com/SimonAnonymous/NeverSleep/releases/download/cli-v1.0.0/NeverSleep-CLI-1.0.0-macos-universal.tar.gz.sha256) · [安装说明](#安装)
+
 ## 常用命令
 
 ```sh
