@@ -3,7 +3,9 @@
 
 简体中文的 macOS 菜单栏工具，界面固定为深色。下载或导出时，可以让电脑继续运行、屏幕自动熄灭。演示时，打开「屏幕保持常亮」即可。
 
-[下载最新版本](https://github.com/SimonAnonymous/NeverSleep/releases/latest) · [MIT 许可证](LICENSE) · macOS 13 及以上
+[下载最新版本](https://github.com/SimonAnonymous/NeverSleep/releases/latest) · [首次安装指南](#安装) · [MIT 许可证](LICENSE) · macOS 13 及以上
+
+> **遇到「Apple 无法验证」？** 先点「完成」，核对安装包后，按[安装指南](#安装)在「隐私与安全性」中确认打开。
 
 <p align="center">
   <img src="docs/menu.png" width="338" alt="深色外观，含快速开始、自定时长和结束时间">
@@ -12,9 +14,45 @@
 
 ## 安装
 
-从发布页下载 ZIP，解压后将 `NeverSleep.app` 放进「应用程序」，打开后点击菜单栏里的月亮图标。建议先退出其他防休眠工具，避免多份请求相互干扰。
+在 [GitHub Releases](https://github.com/SimonAnonymous/NeverSleep/releases/latest) 的 **Assets** 中下载 `NeverSleep-版本号.zip` 和同名的 `.sha256` 校验文件。安装包支持 Apple 芯片和 Intel Mac。核对下载文件后，解压 ZIP，将 `NeverSleep.app` 拖入「应用程序」。升级前请先开盖，结束当前任务并退出旧版。
 
-发布包同时包含 Apple 芯片和 Intel 架构，使用本地临时签名，未经 Apple 公证。若 macOS 拦截首次打开，请先核实下载来源和校验值，再参照 [Apple 的安全打开说明](https://support.apple.com/zh-cn/102445)，也可以按下文从源代码构建。无需关闭系统安全保护。
+### 首次打开时提示「Apple 无法验证」怎么办？
+
+v1.1.7 使用临时签名，未经 Apple 公证。**仅在确认下载来源可信、[校验通过](#核对安装包)后**，才按以下步骤允许这一个应用打开。
+
+1. 双击「应用程序」里的 NeverSleep。若看到「Apple 无法验证」提示，点 **「完成」**。
+2. 打开 **「系统设置」→「隐私与安全性」**，向下滚动到「安全性」。
+3. 找到刚才被阻止的 NeverSleep，点 **「仍要打开」**。按提示验证身份，再点「打开」。
+4. 点击屏幕顶部菜单栏的月亮图标，选择时长即可开始。
+
+没看到「仍要打开」？该按钮通常只在尝试打开后 **1 小时内** 出现。可以再双击一次应用，然后回到「隐私与安全性」。如果是受管理的 Mac，请联系管理员。
+
+**如果提示「将损坏你的电脑」「应用已损坏」，或校验失败，请停止安装。** 不需要关闭系统安全保护。参见 [Apple 的安全打开说明](https://support.apple.com/zh-cn/102445)和[按钮显示时限](https://support.apple.com/zh-cn/guide/mac-help/mh40616/mac)。
+
+### 核对安装包
+
+以 v1.1.7 为例，保留下载的两个文件的原名，放在「下载」文件夹。在「终端」执行以下命令。其他版本请替换命令中的版本号。
+
+```sh
+cd "$HOME/Downloads" && shasum -a 256 -c NeverSleep-1.1.7.zip.sha256
+```
+
+如果浏览器自动解压，请先在「下载」文件夹或废纸篓中找回原 ZIP。
+
+看到 `NeverSleep-1.1.7.zip: OK` 表示文件与发布包一致。校验只能检查文件是否一致，无法替代 Apple 公证。若文件名带有空格或序号，请先确认下载的是哪一份，避免误用旧副本。
+
+<details>
+<summary>终端检查时遇到 invalid API object reference</summary>
+
+如果应用名带空格，例如 `NeverSleep 2.app`，需要给整个路径加引号。也可以输入命令和一个空格后，直接把应用拖到终端窗口。
+
+```sh
+spctl --assess --type execute --verbose=4 "/Applications/NeverSleep 2.app"
+```
+
+这条命令只查询 macOS 的评估结果。临时签名的版本可能显示 `rejected`。普通安装不需要运行它。
+
+</details>
 
 ### 首次使用
 
@@ -88,6 +126,21 @@ open dist/NeverSleep.app
 ```
 
 默认针对本机架构构建。使用 `./scripts/build.sh --universal` 可构建双架构应用和 ZIP，生成的校验值与安装包同在 `dist/`。
+
+<details>
+<summary>维护者发布双架构公证版</summary>
+
+先在本机钥匙串中安装带私钥的 Developer ID Application 证书，按 [Apple 公证流程](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow)使用 `xcrun notarytool store-credentials` 保存公证凭据。不要把密码、私钥或证书提交到仓库。
+
+```sh
+export DEVELOPER_ID_APPLICATION="Developer ID Application: 证书中的完整名称 (团队 ID)"
+export NOTARY_PROFILE="你的钥匙串配置名称"
+./scripts/build.sh --notarize
+```
+
+这条命令会签名并将构建产物提交给 Apple。公证通过后，脚本将票据附加到应用，验证签名和 Gatekeeper 评估，最后在 `dist/notarized/` 生成新的 ZIP 和校验文件。只有本次命令成功时才使用该目录内的产物。默认构建和 `--universal` 仍使用临时签名，不提交公证。
+
+</details>
 
 ### 验证
 
