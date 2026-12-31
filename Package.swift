@@ -8,7 +8,10 @@ let package = Package(
         .target(name: "WakeCore"),
         .target(name: "LidEvents"),
         .executableTarget(name: "NeverSleep", dependencies: ["WakeCore", "LidEvents"]),
-        .executableTarget(name: "LidGuard", dependencies: ["WakeCore"]),
+        .target(name: "LidService", dependencies: ["WakeCore"]),
+        .executableTarget(name: "LidGuard", dependencies: ["LidService"]),
+        .executableTarget(name: "NeverSleepCLI", dependencies: ["WakeCore", "LidService"]),
+        .testTarget(name: "NeverSleepCLITests", dependencies: ["NeverSleepCLI"]),
         .testTarget(name: "WakeCoreTests", dependencies: ["WakeCore"]),
     ]
 )

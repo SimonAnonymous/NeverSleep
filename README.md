@@ -3,7 +3,7 @@
 
 简体中文的 macOS 菜单栏工具，界面固定为深色。下载或导出时，可以让电脑继续运行、屏幕自动熄灭。演示时，打开「屏幕保持常亮」即可。
 
-[下载最新版本](https://github.com/SimonAnonymous/NeverSleep/releases/latest) · [首次安装指南](#安装) · [MIT 许可证](LICENSE) · macOS 13 及以上
+[下载菜单栏版](https://github.com/SimonAnonymous/NeverSleep/releases/latest) · [独立命令行版](docs/CLI.md) · [首次安装指南](#安装) · [MIT 许可证](LICENSE) · macOS 13 及以上
 
 > **遇到「Apple 无法验证」？** 先点「完成」，核对安装包后，按[安装指南](#安装)在「隐私与安全性」中确认打开。
 
@@ -11,6 +11,18 @@
   <img src="docs/menu.png" width="338" alt="深色外观，含快速开始、自定时长和结束时间">
   <img src="docs/lid.png" width="338" alt="运行中，开启合盖后继续运行">
 </p>
+
+## 命令行版
+
+不需要安装或运行 `.app`。在仓库根目录执行 `./scripts/install-cli.sh` 后，可以直接从终端控制后台任务。
+
+```sh
+neversleep start 2h    # 保持电脑运行两小时，允许屏幕熄灭
+neversleep status      # 查看 CLI 任务
+neversleep stop        # 提前结束 CLI 任务
+```
+
+关闭终端后任务继续，到期后后台进程退出。另支持屏幕常亮、硬盘防休眠、指定结束时间和实验性合盖模式。两版的普通任务相互独立。使用 `--lid` 前请先退出菜单栏版，避免争用合盖设置。见[安装、常用命令与卸载](docs/CLI.md)。
 
 ## 安装
 
@@ -142,7 +154,11 @@ export NOTARY_PROFILE="你的钥匙串配置名称"
 
 </details>
 
+命令行版单独执行 `./scripts/build-cli.sh` 构建双架构二进制、压缩包和校验文件。此命令不提交 Apple 公证，不替换现有菜单栏版。
+
 ### 验证
+
+- `python3 scripts/test-cli.py` 在独立的测试通信路径上运行 CLI，检查关闭终端、定时到期、重复启动、前台中断和异常退出清理。测试短暂申请真实防空闲请求，合盖仅用模拟设备。
 
 - `./scripts/test.sh` 用模拟设备检查断言增删、失败回滚、倒计时边界、电池阈值、补发时序、合盖开关去重、回执解析、记录容量、系统事件筛选和异常恢复。
 - `python3 scripts/test-lid-helper.py` 通过真实管道测试模拟合盖助手，覆盖短时卡顿、超时退出、模式切换、断开和撤销。

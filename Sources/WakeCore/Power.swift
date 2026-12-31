@@ -3,13 +3,14 @@ import IOKit.ps
 import IOKit.pwr_mgt
 
 public struct SystemDriver: AssertionDriver {
-    public init() {}
+    private let reason: String
+    public init(reason: String = "NeverSleep active session") { self.reason = reason }
 
     public func create(_ kind: Kind) throws -> UInt32 {
         var id: IOPMAssertionID = 0
         let result = IOPMAssertionCreateWithName(
             kind.rawValue as CFString, IOPMAssertionLevel(kIOPMAssertionLevelOn),
-            "NeverSleep active session" as CFString, &id)
+            reason as CFString, &id)
         guard result == kIOReturnSuccess, id != 0 else {
             throw Failure(operation: kind.rawValue, code: result)
         }
